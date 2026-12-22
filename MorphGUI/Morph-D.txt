@@ -1,0 +1,3276 @@
+
+-- Morph GUI / D / standalone LocalScript
+-- N — выбор облика. M — аватар. K — помощь. X — манекены.
+-- Все модели и визуальные копии целей создаются только на данном клиенте.
+local SETTINGS = { Sound=true, Shake=.45, Intro=true, TVDelay=8.5, LocustDelay=3.45, PracticeCount=3,
+	WillowHeight=56, HuggyHeight=28, BoiledHeight=50, DayHeight=5357.14, DaySmallHeight=180, DaySmall=false, DayMist=true }
+local catalog={
+	[8]={id="Boiled",title="The Boiled One",tag="PHEN-228",size=5,focus=4.98,speed=12,
+		Walk=12,Sprint=23,Crawl=7.6,MetalVolume=0,RespawnEcho=11,
+		desc="Живой сигнал    /    F  камера у цели",
+		tip="ЛКМ  Пронзить    ПКМ / J  Поглотить    Q  Колья    R  Разорвать    G  Паралич    Y  Удар головой\nC  Наклон    T  Появление    V  Лицо    F  Следить за целью    X  Манекены    M  Аватар"},
+	[9]={id="Huggy",title="Huggy Wuggy",tag="Experiment 1170",size=2.8,focus=4.96,speed=22,
+		Walk=22,Sprint=52,Crawl=11,MetalVolume=0,RespawnEcho=11,
+		desc="Плюшевый охотник    /    F  камера у цели",
+		tip="ЛКМ  Серия    ПКМ / J  Укус    Q  Прыжок    R  Разрыв    G  Тиски    Y  Вихрь\nB  Бросок    L  Погоня    H  Засада    C  Наклон    T  Выход    X  Манекены    M  Аватар"},
+}
+local choices={8,9}
+local menuOpen,changing,active,selected=true,false,nil,choices[1]
+local showMenu,chooseMorph,closeMenu,buttonUnderMouse
+local spawnTicket=0
+local retainedPosition=nil
+local function getConfig(index)
+	local opts=table.clone(catalog[index])
+	for k,v in SETTINGS do opts[k]=v end
+	if index==4 then opts.Intro=false end
+	if index==5 then opts.TVDelay=SETTINGS.LocustDelay end
+	if index==7 then
+		opts.size=math.clamp(opts.DaySmall and opts.DaySmallHeight or opts.DayHeight,50,5500)/10
+		opts.speed*=opts.size
+	end
+	if index==8 then opts.size=math.clamp(opts.BoiledHeight,22,150)/10 end
+	if index==9 then
+		opts.size=math.clamp(opts.HuggyHeight,14,54)/10
+		opts.Walk=opts.size*7.9 opts.Sprint=opts.size*18.6 opts.Crawl=opts.size*3.97 opts.speed=opts.Walk
+	end
+	if index==10 then
+		opts.size=math.clamp(opts.WillowHeight,24,105)/10
+		opts.speed=4.36*opts.size opts.Walk=opts.speed opts.Sprint=opts.speed*2.35
+	end
+	return opts
+end
+local Run = game:GetService("RunService")
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local Gui = game:GetService("GuiService")
+local Starter = game:GetService("StarterGui")
+local Debris = game:GetService("Debris")
+local me = Players.LocalPlayer
+assert(Run:IsClient() and me, "Morph GUI must run in a LocalScript in StarterPlayerScripts")
+local gui = me:WaitForChild("PlayerGui")
+local V, CF, A, RGB = Vector3.new, CFrame.new, CFrame.Angles, Color3.fromRGB
+local X, Y, Z, O = Vector3.xAxis, Vector3.yAxis, Vector3.zAxis, Vector3.zero
+local sin, cos, pi, tau = math.sin, math.cos, math.pi, 2 * math.pi
+local clamp, abs, min, max = math.clamp, math.abs, math.min, math.max
+local function unit(v,alt) return v.Magnitude > 0.0001 and v.Unit or alt end
+local function plane(v,n) return v - n * v:Dot(n) end
+local function tangent(v,n)
+	local base = abs(n.Z) < .96 and -Z or Y
+	return unit(plane(v,n), plane(base,n).Unit)
+end
+local function mix(a,b,x) return a+(b-a)*x end
+local function smooth(x)
+	x = clamp(x,0,1)
+	return x*x*(3-2*x)
+end
+local function ease(t,a,b) return smooth((t-a)/(b-a)) end
+local function pulse(t,a,b,c,d) return ease(t,a,b)*(1-ease(t,c,d)) end
+local function rate(dt,k) return 1-math.exp(-dt*k) end
+local function make(class,parent,props)
+	local ob = Instance.new(class)
+	for k,v in pairs(props or {}) do ob[k]=v end
+	ob.Parent = parent
+	return ob
+end
+local function bind(context,name,key,kind)
+	local act=make("InputAction",context,{Name=name,Type=kind or Enum.InputActionType.Bool})
+	make("InputBinding",act,{KeyCode=Enum.KeyCode[key]})
+	return act
+end
+local function frame(p,f,u)
+	return CFrame.fromMatrix(p,f:Cross(u),u,-f)
+end
+local function along(a,b,normal)
+	local f = unit(b-a,-Z)
+	local up = tangent(normal or Y,f)
+	return frame((a+b)*.5,f,up), max(.012,(a-b).Magnitude)
+end
+local function segment(a,b,pole,len1,len2)
+	local delta=b-a
+	local ax=unit(delta,-Y)
+	local d=max(.05,delta.Magnitude)
+	local x=clamp((d*d+len1*len1-len2*len2)/(2*d),0,d)
+	local y=math.sqrt(max(.008,len1*len1-x*x))
+	return a+ax*x+tangent(pole,ax)*y
+end
+local black,shell,steel,edge = RGB(13,13,22),RGB(32,31,45),RGB(65,62,81),RGB(118,111,126)
+local ivory, fossil, amber, core = RGB(234,216,179),RGB(165,128,100),RGB(255,118,39),RGB(255,228,149)
+local wine,red = RGB(80,24,36),RGB(243,55,33)
+local neon,mat,metal = Enum.Material.Neon, Enum.Material.SmoothPlastic, Enum.Material.Metal
+local sculptParts,sculptDone,retired=nil,true,false
+local fetching,faceStatus=false,""
+-- Optional MeshParts bundled in the place. Only geometry and surface data are reused.
+local function bundledMesh(uri,name)
+	if typeof(script)~="Instance" then return nil end
+	local folder=script:FindFirstChild("Meshes")
+	if not folder then return nil end
+	local original
+	for _,item in folder:GetDescendants() do
+		if item:IsA("MeshPart") and item.Archivable then
+			if item.MeshId==uri then
+				original=item
+				break
+			end
+			if item.Name==name then original=item end
+		end
+	end
+	if not original then return nil end
+	local copy=original:Clone()
+	if not copy then return nil end
+	for _,child in copy:GetChildren() do
+		if child:IsA("SurfaceAppearance") then child:ClearAllChildren() else child:Destroy() end
+	end
+	copy.LocalTransparencyModifier=0
+	copy.Transparency=0
+	return copy
+end
+
+local prototype
+local meshReady=false
+task.spawn(function()
+	local ok,mesh=pcall(function()
+		return game:GetService("AssetService"):CreateMeshPartAsync(Content.fromUri("rbxasset://models/MaterialManager/smooth_sphere.mesh"))
+	end)
+	if ok and mesh then
+		if retired then mesh:Destroy() else prototype=mesh end
+	end
+	meshReady=true
+end)
+local function solid(parent,name,sz,cf,color,material,kind)
+	if prototype and kind=="o" and material==Enum.Material.Concrete then
+		local m=prototype:Clone()
+		m.Name=name m.CanCollide=false m.Anchored=true m.CanQuery=false m.CanTouch=false
+		m.Color=color m.Material=name=="Tissue" and Enum.Material.Slate or sz.Y>3.7 and sz.X>2.65 and Enum.Material.Rock or Enum.Material.Slate m.Size=sz m.CFrame=cf m.Parent=parent
+		return m
+	end
+	local p=make(kind=="w" and "WedgePart" or "Part",nil,{
+		Name=name,Anchored=true,CanCollide=false,CanQuery=false,CanTouch=false,
+		Material=material or mat, Color=color, Size=sz, CFrame=cf, CastShadow=material~=neon,
+	})
+	if kind=="o" then make("SpecialMesh",p,{MeshType=Enum.MeshType.Sphere}) end
+	p.Parent=parent
+	return p
+end
+local dummyBase,dummyClosed
+local springReady=true
+task.spawn(function()
+	local desc=Instance.new("HumanoidDescription")
+	local ok,body=pcall(function()
+		return Players:CreateHumanoidModelFromDescriptionAsync(desc,Enum.HumanoidRigType.R15)
+	end)
+	desc:Destroy()
+	if ok then
+		if dummyClosed then body:Destroy() return end
+		pcall(function() game:GetService("ContentProvider"):PreloadAsync({body}) end)
+		if dummyClosed then body:Destroy() else dummyBase=body end
+	end
+end)
+local function trainee(index,ground,dir)
+	local m=dummyBase and dummyBase:Clone() or Instance.new("Model")
+	local skin=({RGB(255,208,131),RGB(197,136,92),RGB(237,172,124)})[index]
+	local coat=({RGB(31,94,152),RGB(155,57,38),RGB(64,101,82)})[index]
+	local denim=RGB(42,49,66)
+	local rubber=RGB(27,25,30)
+	local trim=({RGB(242,183,55),RGB(238,232,218),RGB(174,209,187)})[index]
+	local function join(base,n,sz,cf,col,shape,material)
+		local ob=solid(m,n,sz,base.CFrame*cf,col,material or mat,shape)
+		ob.Massless=true ob.Anchored=false
+		make("Weld",ob,{Part0=base,Part1=ob,C0=cf})
+		return ob
+	end
+	local root=m:FindFirstChild("HumanoidRootPart")
+	if not root then
+		-- Full set of articulated limbs while the avatar service is offline.
+		root=solid(m,"HumanoidRootPart",V(2,2,1),CF(),black)
+		root.Transparency=1
+		local function limb(p,n,sz,offset,j,joint)
+			local part=solid(m,n,sz,p.CFrame*CF(offset),coat)
+			part.Anchored=false
+			make("Motor6D",p,{Name=j,Part0=p,Part1=part,C0=CF(joint),C1=CF(joint-offset)})
+			return part
+		end
+		local lo=limb(root,"LowerTorso",V(1.94,.48,.95),V(0,-.726,0),"Root",O)
+		local body=limb(lo,"UpperTorso",V(1.96,1.52,1),V(0,1,0),"Waist",Y*.24)
+		local h=limb(body,"Head",V(1.26,1.15,1.19),V(0,1.33,0),"Neck",Y*.75)
+		make("SpecialMesh",h,{MeshType=Enum.MeshType.Head,Scale=V(1,1,1)})
+		for _,s in ipairs({-1,1}) do
+			local id=s==1 and "Right" or "Left"
+			local arm=limb(body,id.."UpperArm",V(.86,1,.91),V(1.44*s,.245,0),id.."Shoulder",V(s,.6,0))
+			local fore=limb(arm,id.."LowerArm",V(.81,.8,.86),-Y*.916,id.."Elbow",-Y*.5)
+			limb(fore,id.."Hand",V(.78,.365,.81),-Y*.595,id.."Wrist",-Y*.4)
+			local thigh=limb(lo,id.."UpperLeg",V(.94,1,.94),V(.5*s,-.744,0),id.."Hip",V(.5*s,-.23,0))
+			local shin=limb(thigh,id.."LowerLeg",V(.91,.826,.914),-Y*.92,id.."Knee",-Y*.5)
+			limb(shin,id.."Foot",V(.94,.343,1.13),V(0,-.574,-.082),id.."Ankle",-Y*.4)
+		end
+		m.PrimaryPart=root
+	end
+	local hum=m:FindFirstChildOfClass("Humanoid")
+	if hum then hum.AutomaticScalingEnabled=false hum.DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None hum.AutoRotate=false hum.EvaluateStateMachine=false end
+	local joints={}
+	for _,p in m:GetDescendants() do
+		if p:IsA("BasePart") then
+			p.Anchored=p==root p.CanCollide=false p.CanTouch=false p.CanQuery=false
+			local name=p.Name
+			p.Color=(name=="Head" or name:find("Hand")) and skin or name:find("Foot") and rubber
+				or (name=="LowerTorso" or name:find("Leg")) and denim or coat
+		elseif p:IsA("Motor6D") or p:IsA("AnimationConstraint") then joints[p.Name]=p
+		elseif p:IsA("LuaSourceContainer") then p:Destroy() end
+	end
+	local head,body=m.Head,m.UpperTorso
+	-- Dynamic heads lose the avatar tint outside a Humanoid. Keep the same face when picked up.
+	if head:IsA("MeshPart") then head.TextureID="" end
+	for _,p in head:GetChildren() do if p:IsA("Decal") or p:IsA("SurfaceAppearance") then p:Destroy() end end
+	local zFace=-head.Size.Z*.48
+	for _,s in ipairs({-1,1}) do
+		local x=s*.155
+		join(head,"Eye",V(.089,.152,.055),CF(x,.051,zFace),black,"o")
+		join(head,"Brow",V(.174,.04,.055),CF(x,.193,zFace+.013)*A(0,-.211*s,-s*(.17+.061*index)),rubber,"o")
+	end
+	join(head,"Mouth",index==1 and V(.197,.145,.084) or V(.296,.064,.071),CF(0,-.195,zFace-.014)*A(0,0,.14*(index-2)),black,"o")
+	local top=head.Size.Y*.375
+	local brim=CF(0,top,0)*A(.055,index==2 and pi or -.135,0)
+	join(head,"Crown",V(1.35,.61,1.34),brim*CF(0,.1,0),coat,"o")
+	join(head,"Band",V(1.375,.199,1.37),brim,denim,"o")
+	join(head,"Visor",V(1.34,.099,1.09),brim*CF(0,0,-.49),coat,"o")
+	join(head,"Pin",V(.19,.168,.034),brim*CF(0,.118,-.655),trim,"o")
+	local z=-body.Size.Z*.51
+	join(body,"Zip",V(.046,1.43,.038),CF(0,0,z),rubber)
+	join(body,"Vest",V(1.89,.154,.067),CF(0,-.225,z),trim)
+	join(body,"Pocket",V(.49,.414,.085),CF(-.532,.222,z),coat:Lerp(denim,.24))
+	join(body,"Badge",V(.32,.08,.096),CF(-.532,.269,z-.013),trim)
+	join(m.LowerTorso,"Buckle",V(.43,.215,.081),CF(0,0,-.5),edge,nil,metal)
+	for _,s in ipairs({"Left","Right"}) do
+		local arm=m[s.."LowerArm"]
+		join(arm,s.."Cuff",V(arm.Size.X+.019,.12,arm.Size.Z+.015),CF(0,-.215,0),trim)
+		local foot=m[s.."Foot"]
+		local hand=m[s.."Hand"]
+		local sign=s=="Left" and -1 or 1
+		join(hand,s.."HandPalm",V(hand.Size.X*.97,.435,.952),CF(0,-.117,-.038),skin)
+		join(hand,s.."HandThumb",V(.235,.337,.313),CF(-.385*sign,-.093,-.479),skin,"o")
+		join(foot,s.."FootBoot",V(foot.Size.X+.025,.403,foot.Size.Z+.242),CF(0,.072,-.113),rubber)
+		join(foot,s.."Sole",V(foot.Size.X+.048,.101,foot.Size.Z+.294),CF(0,-.151,-.128),edge)
+	end
+	local foot=m.LeftFoot
+	local altitude=hum and hum.HipHeight+root.Size.Y*.5+.047 or 3.23
+	m:PivotTo(frame(ground+Y*altitude,-dir,Y)*root.CFrame:ToObjectSpace(m:GetPivot()))
+	return m,root,joints
+end
+-- Day 17. Pose coordinates are in tenths of standing height, forward is -Z.
+-- TheBoiledOne | surface IDs and bind poses from the supplied model.
+-- Only MeshParts are reused. The pose driver does not run anything from the source model.
+local signalSurfaces={
+{"Teeth.","rbxassetid://134527720103157","966a6a",V(-1.1929398,7.3687220,0.1421509),V(0.1913627,0.2268763,0.5376089)},
+{"Spikes2","rbxassetid://103346645532219","000000",V(0.0047302,-2.3465261,-0.1780376),V(2.1460516,15.2636127,5.7919054)},
+{"Reye.","rbxassetid://110355224909115","a55f5f",V(-1.1344986,8.6924696,-0.4846382),V(0.4822814,0.4822807,0.4822813)},
+{"InnerHead.","rbxassetid://101597454044807","210d0d",V(-0.9854050,7.7311430,0.0033092),V(0.9003534,1.6001444,1.4149216)},
+{"Gums.","rbxassetid://87148108080957","210d0d",V(-0.9871292,7.3672533,0.1452274),V(0.5954518,0.4459796,0.6194112)},
+{"Spikes1","rbxassetid://112507246446811","000000",V(-0.5350189,8.3317614,-0.2788963),V(0.8997831,3.1817436,4.2131186)},
+{"Leye.","rbxassetid://103435113881003","a55f5f",V(-1.1344986,8.6706781,0.2202902),V(0.5392566,0.5392570,0.5392565)},
+{"Larm.","rbxassetid://120516915826089","7f4b4b",V(-0.3812408,0.5859661,4.1169586),V(1.1512868,2.0346107,6.2521133)},
+{"Head.","rbxassetid://119630966003026","9f5e5e",V(-0.7580338,8.1787176,-0.0742826),V(1.4887567,2.7010880,2.9162455)},
+{"TorsoBlanket","rbxassetid://81775053211373","bdbbbf",V(0.0412598,-1.5549574,0.1431980),V(3.2301078,18.3031425,3.9393797)},
+{"InnerTorso2","rbxassetid://97132645964899","784747",V(-1.2143478,3.9889536,-0.0371304),V(0.7024922,1.8299143,2.1551490)},
+{"Rarm.","rbxassetid://72835329380113","7f4b4b",V(-0.3818588,-3.0519857,-4.0502005),V(1.1500478,2.3379416,6.1493320)},
+{"Neck.","rbxassetid://72522951149019","834d4d",V(-0.2026672,7.2504988,0.2139368),V(1.1236234,1.9447923,1.1909837)},
+{"InnerTorso1","rbxassetid://107684158839774","714242",V(-0.6816864,3.5619774,0.0005999),V(1.5898390,3.0434113,2.3334785)},
+{"InnerTorso3","rbxassetid://117359742016533","764646",V(-1.3260956,1.7516699,-0.1104221),V(0.3649858,1.6868539,0.6371258)},
+}
+local signalJoints={
+{"Torso1","RootPart",CF(-0.1635600,-10.3768616,-0.0012323,1.0000000,0.0000000,0.0000002,0.0000000,1.0000000,-0.0000002,-0.0000002,0.0000002,1.0000000)},
+{"Torso2","Torso1",CF(0.0000001,1.8985748,-0.0000000,1.0000000,0.0000000,-0.0000002,-0.0000000,1.0000000,0.0000000,0.0000002,0.0000000,1.0000000)},
+{"Torso3","Torso2",CF(-0.0000001,1.8641119,0.0000000,1.0000000,0.0000000,-0.0000000,-0.0000000,1.0000000,0.0000000,0.0000000,0.0000000,1.0000000)},
+{"Torso4","Torso3",CF(0.0000000,1.8494596,-0.0000000,1.0000000,0.0000000,-0.0000000,-0.0000000,1.0000000,0.0000000,0.0000000,0.0000000,1.0000000)},
+{"Rarm1","Torso4",CF(0.0000001,2.6701956,-1.2071190,1.0000000,-0.0000001,0.0000007,-0.0000005,-0.8105329,0.5856931,0.0000005,-0.5856931,-0.8105329)},
+{"Rarm2","Rarm1",CF(-0.0000001,2.4106069,-0.0000001,1.0000000,-0.0000005,0.0000006,0.0000005,-0.2893732,-0.9572164,0.0000006,0.9572164,-0.2893732)},
+{"Rarm3","Rarm2",CF(0.0000000,1.8428580,-0.0000010,1.0000000,0.0000004,0.0000003,-0.0000004,0.4112272,0.9115329,0.0000003,-0.9115329,0.4112272)},
+{"Torso5","Torso4",CF(0.0000001,2.0246143,0.0000000,1.0000000,-0.0000000,0.0000002,0.0000000,1.0000000,0.0000000,-0.0000002,-0.0000000,1.0000000)},
+{"Torso6","Torso5",CF(0.0000000,2.0945444,-0.0000000,0.9988754,0.0474150,0.0000001,-0.0474150,0.9988754,-0.0000000,-0.0000001,0.0000000,1.0000002)},
+{"Torso7","Torso6",CF(-0.0000000,2.1069050,0.0000000,0.9999992,-0.0013116,-0.0000003,0.0013116,0.9999992,0.0000000,0.0000003,-0.0000000,1.0000000)},
+{"Torso8","Torso7",CF(0.0000001,1.7334223,0.0000000,0.9993597,0.0356768,0.0027320,-0.0354527,0.9976172,-0.0591870,-0.0048371,0.0590522,0.9982433)},
+{"Torso9","Torso8",CF(0.0000000,1.9579902,0.0000001,0.9583194,-0.2853483,0.0141577,0.2856693,0.9563234,-0.0619556,0.0041396,0.0634177,0.9979785)},
+{"Neck","Torso9",CF(-0.0000005,1.6461968,-0.0000004,0.9910898,-0.1291378,-0.0326251,0.1327023,0.9362910,0.3251913,-0.0114479,-0.3266233,0.9450854)},
+{"Xhead","Neck",CF(-0.3073473,1.2181201,0.0175660,0.9593129,0.2671778,0.0912964,-0.2609223,0.9624491,-0.0749096,-0.1078824,0.0480404,0.9930024)},
+{"XLeye","Xhead",CF(-0.2371307,0.8915553,0.2872244,-0.0380690,-0.9978071,-0.0541477,-0.2945464,0.0629842,-0.9535595,0.9548786,-0.0203521,-0.2962982)},
+{"XReye","Xhead",CF(-0.2148600,1.0204148,-0.4058113,-0.0380691,-0.9978070,-0.0541480,-0.2945464,0.0629846,-0.9535594,0.9548786,-0.0203520,-0.2962982)},
+{"Larm1","Torso6",CF(0.0022208,2.0601172,1.1910623,0.9994717,0.0299775,-0.0125669,0.0091935,-0.6315313,-0.7752960,-0.0311778,0.7747707,-0.6314732)},
+{"Larm2","Larm1",CF(-0.0000007,1.8309515,-0.0000014,0.9981749,-0.0477542,-0.0369659,0.0477545,0.2494823,0.9672013,-0.0369656,-0.9672013,0.2513074)},
+{"Larm3","Larm2",CF(0.0000000,1.7277834,0.0000004,0.9987665,0.0429102,-0.0249821,-0.0429102,0.4927871,-0.8690913,-0.0249821,0.8690913,0.4940205)},
+}
+local signalOffset=V(-0.0412598,10.7065287,-0.0590744)
+local signalHeight=20.629161834716797
+local shroudBase,shroudDone=false,false
+local signalParts={}
+local signalPending={}
+local function fetchSignal()
+	local src=workspace:FindFirstChild("TheBoiledOne")
+	if shroudDone then
+		for i,p in signalParts do p:Destroy() signalParts[i]=nil end
+		shroudDone=false shroudBase=nil
+	end
+	local remaining=#signalSurfaces
+	local function finish()
+		remaining-=1
+		if remaining==0 then
+			shroudDone=true
+			shroudBase=not next(signalPending)
+		end
+	end
+	for i,row in signalSurfaces do
+		signalPending[i]=true
+		local cached=bundledMesh(row[2],row[1])
+		if cached then
+			signalParts[i]=cached
+			signalPending[i]=nil
+			finish()
+			continue
+		end
+		local original=src and src:FindFirstChild(row[1],true)
+		if original and original:IsA("MeshPart") and original.MeshId==row[2] then
+			local p=original:Clone()
+			if p then
+				p:ClearAllChildren()
+				signalParts[i]=p signalPending[i]=nil finish()
+				continue
+			end
+		end
+		task.spawn(function()
+			local service=game:GetService("AssetService")
+			local template=src or workspace:WaitForChild("TheBoiledOne",.55)
+			local part=template and template:WaitForChild(row[1],1.2)
+			if not retired and part and part:IsA("MeshPart") and part.MeshId==row[2] then
+				local p=part:Clone()
+				if p then
+					p:ClearAllChildren()
+					signalParts[i]=p signalPending[i]=nil finish()
+					return
+				end
+			end
+			for attempt=1,2 do
+				local ok,p=pcall(function()
+					return service:CreateMeshPartAsync(Content.fromUri(row[2]))
+				end)
+				if ok and p then
+					if retired then p:Destroy() else signalParts[i]=p signalPending[i]=nil end
+					break
+				end
+				if attempt==1 then task.wait(.36) else warn("Morph GUI / "..row[1].." / "..tostring(p)) end
+			end
+			finish()
+		end)
+	end
+end
+fetchSignal()
+local function boiledRig(model,world,env)
+	local boil=env.boil
+	local parts,joints,rest,posed={},{},{},{}
+	local height=signalHeight
+	local unitScale=10/height
+	local orient=A(0,-pi/2,0)
+	local upright=CF(signalOffset)
+	local node
+	local rateScale=1
+	local function stretch(cf) return cf.Rotation+cf.Position*rateScale end
+	local function assemble()
+		node=solid(model,"RootPart",V(.25,.25,.25),CF(),RGB(0,0,0),mat)
+		node.Transparency=1 node.CastShadow=false model.PrimaryPart=node
+		table.insert(parts,node)
+		joints.RootPart=node rest.RootPart=orient*upright
+		for _,row in signalJoints do
+			local name,parent,offset=row[1],row[2],row[3]
+			joints[name]=make("Bone",joints[parent],{Name=name,CFrame=stretch(offset)})
+			rest[name]=rest[parent]*offset
+		end
+		for i,row in signalSurfaces do
+			if signalParts[i] then
+				local p=signalParts[i]:Clone()
+				p.Name=row[1]
+				p.Material=Enum.Material.Concrete
+				p.Color=Color3.fromHex(row[3])
+				p.Size=row[5]*rateScale
+				p.CanQuery=false p.CanTouch=false p.CanCollide=false
+				p.CastShadow=true p.Massless=true
+				local offset=CF(row[4]*rateScale)
+				p.CFrame=offset
+				p.Anchored=false
+				p.Parent=model
+				make("Motor6D",node,{Name="Bind"..i,Part0=node,Part1=p,C0=offset})
+				parts[#parts+1]=p
+			end
+		end
+		make("AnimationController",model,{Name="PoseController"})
+	end
+	local function render(t,dt)
+		local size=t.size or 1
+		local root=t.basis or CF()
+		if not node then rateScale=size*unitScale assemble() end
+		local time=t.clock
+		local a=t.act or {}
+		local id,u=a.id,a.t or 0
+		local gait=t.pace or 0
+		local ph=t.ph or 0
+		local enter=id=="Wake"
+		local rise=enter and ease(u,.19,2.398) or 1
+		local open=a.open or 0
+		local arch=a.arch or 0
+		local strike=a.crush or 0
+		local low=max(t.stance or 0,t.rest or 0)*(1-(a.weight or 0))
+		local breath=sin(time*1.27)
+		local sway=.081*sin(time*.818)+.175*gait*sin(ph)
+		local recoil=(a.wind or 0)+.084*gait*cos(ph)
+		local turn=(a.side or 0)*recoil
+		local bend=low*.84+(1-rise)*.72
+		local target=a.dest and root:PointToObjectSpace(a.dest)/size or V(0,.35,-4.4)
+		local reach=clamp(-target.Z,.85,6.02)
+		local shift=V(0,-(1-rise)*9.87,0)
+		posed.RootPart=rest.RootPart+shift/unitScale
+		local poseRoot=root*stretch(posed.RootPart)
+		if boil then
+			node.CFrame=poseRoot
+		else
+			model:PivotTo(poseRoot)
+		end
+		local spine={"Torso1","Torso2","Torso3","Torso4","Torso5","Torso6","Torso7","Torso8","Torso9","Neck","Xhead"}
+		local fold={V(0,.164,0),V(0,1.06,.08),V(.05,1.98,.239),V(.08,2.86,.42),V(.06,3.828,.52),V(.03,4.786,.23),V(-.138,5.56,-.366),V(-.327,5.927,-1.122),V(-.465,5.91,-2.116),V(-.49,5.482,-2.985),V(-.403,4.985,-3.527)}
+		local slam={V(0,.16,0),V(.02,1.08,.015),V(.084,1.99,.105),V(.155,2.86,.182),V(.215,3.77,.015),V(.22,4.39,-reach*.149),V(.242,4.605,-reach*.392),V(.21,4.231,-reach*.645),V(.149,3.37,-reach*.849),V(.04,2.085,-reach*.961),V(0,1.103,-reach)}
+		local p={}
+		local function place(name,parent,goal)
+			posed[name]=goal
+			joints[name].CFrame=stretch(posed[parent]:ToObjectSpace(goal))
+		end
+		for j,name in spine do
+			local r=(j-1)/10
+			local w=smooth((r-.32)/.62)
+			local pos=rest[name].Position*unitScale
+			local across=-.492*smooth((r-.51)/.352)+sway*r+.252*w*turn
+			local lift=(.057*breath+.197*arch)*w
+			local drift=w*(recoil+.136*sin(time*1.1-.73*r))-.28*r*gait
+			local q=pos+V(across,lift,drift)+V(.086*gait*r*sin(ph-3*r),0,.072*gait*r*cos(ph*1.32-3*r))
+			p[j]=q:Lerp(fold[j]+X*sway*r,bend):Lerp(slam[j]+X*target.X*r,strike)+shift
+			if j==11 then p[j]+=V(0,.105,-.121) end
+		end
+		for i,name in spine do
+			local tangent=unit(p[math.min(11,i+1)]-p[math.max(1,i-1)],Y)
+			local lean=.39*math.atan2(-tangent.X,max(.39,tangent.Y))
+			local bow=math.atan2(tangent.Z,tangent.Y)*.812
+			local rot=A(bow,.051*sin(time*.765+i*.44)+.168*turn,lean)
+			if i==1 then rot=CF() end
+			if i==11 then
+				local snap=.059*sin(14*time)*max(0,sin(time*1.73))^17
+				rot=A(-.061-.049*breath+.143*arch-.17*open-.48*bend-1.11*strike+snap,.10*sin(time*.672)+.29*turn,.058*sin(time*.972)-.041+.045*gait*sin(ph)+snap)
+			end
+			place(name,spine[i-1] or "RootPart",CF(p[i]/unitScale)*rot*rest[name].Rotation)
+		end
+		-- Pivot each driven arm in the original bind space, preserving the asymmetric elbows.
+		for s=-1,1,2 do
+			local parent=s==1 and "Torso6" or "Torso4"
+			local prefix=s==1 and "Larm" or "Rarm"
+			local focus=(a.side or 0)==s and 1 or .24
+			local claw=id=="Thorn" and focus*pulse(u,.16,.46,.74,1.38) or 0
+			local draw=id=="Feast" and pulse(u,.46,1.86,2.62,3.954) or 0
+			local part=id=="Rip" and pulse(u,.23,.772,2.04,2.407) or 0
+			local wrench=id=="Rip" and pulse(u,2.05,2.29,2.551,3.37) or 0
+			local heave=id=="Pale" and pulse(u,.03,.591,.67,1.265) or 0
+			local call=id=="Signal" and pulse(u,.288,1.988,2.858,3.814) or 0
+			for i=1,3 do
+				local name=prefix..i
+				local roll=sin(time*1.45+s*.86-i*.547)*.083+.132*gait*sin(ph+s*1.641-i*.433)
+				local lift=roll+.38*draw+.647*heave+.48*call-.271*claw+.144*wrench
+				local sweep=.247+.113*sin(time*.98+s*1.51-i*.317)+.633*claw+.206*draw+.536*part-.56*wrench+.24*strike
+				if i==2 then lift=.1*roll+.29*draw-.51*call-.12*part sweep=.148+.24*part+.115*claw end
+				if i==3 then lift=.28*sin(time*1.86+i+s)+.348*call-.41*claw sweep=.126+.105*sin(time*1.08) end
+				local base=posed[parent]*rest[parent]:ToObjectSpace(rest[name])
+				local rot=A(.113*sin(time*.76+s*4-i)-.37*strike,s*sweep,s*lift)
+				place(name,parent,CF(base.Position)*rot*base.Rotation)
+				parent=name
+			end
+			local eye=s==1 and "XLeye" or "XReye"
+			local e=posed.Xhead*rest.Xhead:ToObjectSpace(rest[eye])
+			place(eye,"Xhead",CF(e.Position)*A(-.134-.145*open,.172*sin(time*1.341)+turn*.401,0)*e.Rotation)
+		end
+		local function point(name,q)
+			return posed[name]:PointToWorldSpace(rest[name]:PointToObjectSpace(orient*q))*unitScale
+		end
+		local mouth=point("Xhead",V(-1.442,18.368,.042))
+		if boil then
+			boil.mouth=root*(mouth*size)
+			boil.sockets={}
+			for i=1,6 do
+				local s=i%2==1 and -1 or 1
+				local base=p[7+i%2]+V(.52*s,-i*.104,-.392)
+				if i<=2 and (id=="Thorn" or id=="Rip" or id=="Feast") then
+					local limb=s==1 and "Larm3" or "Rarm3"
+					base=point(limb,V(-.573,s==1 and 10.74 or 7.3,s*6.376))
+				end
+				boil.sockets[i]=root*(base*size)
+			end
+		end
+		return point("Xhead",V(-.86,18.998,-.129))
+	end
+	return render,parts,{}
+end
+local plushHeight=15.721410751342773
+local plushRest={
+{"rig",0,CF(0.0000000,0.0000000,0.0000000,1.0000000,0.0000000,0.0000000,0.0000000,1.0000000,-0.0000007,-0.0000000,0.0000007,1.0000000)},
+{"joints_GRP",1,CF(0.0000000,0.0000000,0.0000000,1.0000000,0.0000000,0.0000000,-0.0000000,1.0000000,-0.0000000,-0.0000000,0.0000000,1.0000000)},
+{"body_JNT1",2,CF(0.0000000,9.6623363,-0.0642929,1.0000000,-0.0000000,0.0000001,0.0000000,-0.9995066,-0.0314107,0.0000001,0.0314107,-0.9995066)},
+{"body_JNT2",3,CF(0.0000000,-0.5190792,0.0004807,1.0000000,0.0000000,0.0000002,-0.0000000,-0.9955180,0.0945722,0.0000002,-0.0945722,-0.9955180)},
+{"body_JNT3",4,CF(0.0000000,0.5226831,-0.0009842,1.0000000,-0.0000000,-0.0000001,0.0000000,0.9880662,-0.1540304,0.0000001,0.1540304,0.9880662)},
+{"body_JNT4",5,CF(0.0000000,0.5103359,-0.0316467,1.0000000,0.0000000,0.0000001,-0.0000000,0.9999369,0.0112392,-0.0000001,-0.0112392,0.9999369)},
+{"body_JNT5",6,CF(0.0000000,0.5058174,-0.0348129,1.0000000,0.0000000,0.0000000,-0.0000000,0.9901019,0.1403511,-0.0000000,-0.1403511,0.9901019)},
+{"head_JNT",7,CF(0.0000000,0.4854240,-0.0373840,1.0000000,-0.0000000,-0.0000001,0.0000000,1.0000000,-0.0000001,0.0000001,0.0000001,1.0000000)},
+{"head_jaw_JNT",8,CF(0.0000000,1.3173618,-0.0279999,1.0000000,0.0000000,0.0000003,-0.0000003,0.0000020,1.0000000,0.0000000,-1.0000000,0.0000020)},
+{"lf_eye_JNT",9,CF(-0.4157867,0.6377411,0.1901417,1.0000000,-0.0000000,-0.0000000,0.0000000,1.0000000,-0.0000003,0.0000000,0.0000003,1.0000000)},
+{"rt_eye_JNT",9,CF(0.4133377,0.6179581,0.0765209,1.0000000,-0.0000000,-0.0000000,0.0000000,1.0000000,-0.0000003,0.0000000,0.0000003,1.0000000)},
+{"head_rt_JNT",9,CF(1.1214676,0.0412216,0.6246014,1.0000000,-0.0000002,-0.0000000,0.0000002,1.0000000,-0.0000003,0.0000000,0.0000003,1.0000000)},
+{"head_lf_JNT",9,CF(-1.1298599,0.0412216,0.6245975,1.0000000,-0.0000002,-0.0000000,0.0000002,1.0000000,-0.0000003,0.0000000,0.0000003,1.0000000)},
+{"mouth_JNT14",9,CF(-1.1814728,0.6615372,-0.0256271,1.0000000,-0.0000000,-0.0000000,0.0000000,1.0000000,-0.0000003,0.0000000,0.0000003,1.0000000)},
+{"mouth_JNT12",9,CF(-0.5500031,0.6099625,-0.2376728,0.9999760,0.0004568,0.0069210,-0.0004568,0.9999999,-0.0000021,-0.0069210,-0.0000011,0.9999761)},
+{"mouth_JNT10",9,CF(0.0000000,0.7716064,-0.2042542,1.0000000,-0.0000000,-0.0000000,0.0000000,1.0000000,-0.0000003,0.0000000,0.0000003,1.0000000)},
+{"mouth_JNT3",9,CF(0.5500031,0.6099625,-0.2376671,0.9999760,-0.0004568,-0.0069217,0.0004568,0.9999999,-0.0000021,0.0069217,-0.0000011,0.9999761)},
+{"mouth_JNT1",9,CF(1.1814728,0.6615372,-0.0256195,1.0000000,-0.0000000,-0.0000006,-0.0000000,1.0000000,-0.0000003,0.0000006,0.0000003,1.0000000)},
+{"mouth_JNT6",8,CF(0.7884750,0.6037540,-0.5372696,1.0000000,0.0000000,0.0000000,-0.0000000,1.0000000,-0.0000002,-0.0000000,0.0000002,1.0000000)},
+{"mouth_JNT8",8,CF(0.0000000,-0.0311470,-0.6067657,1.0000000,0.0000000,0.0000000,-0.0000000,1.0000000,0.0000001,-0.0000000,-0.0000001,1.0000000)},
+{"mouth_JNT17",8,CF(-0.7884750,0.6037540,-0.5372696,1.0000000,0.0000000,0.0000000,-0.0000000,1.0000000,-0.0000002,-0.0000000,0.0000002,1.0000000)},
+{"lf_shoulder_JNT",7,CF(-0.4609451,0.0694389,-0.0328293,-0.0000002,-0.9991578,-0.0410340,1.0000000,-0.0000001,-0.0000012,0.0000012,-0.0410340,0.9991578)},
+{"lf_arm_JNT1",22,CF(0.0079079,0.4955368,0.0410004,1.0000000,0.0000157,-0.0000011,-0.0000157,0.9994649,0.0327093,0.0000016,-0.0327093,0.9994649)},
+{"lf_arm_JNT2",23,CF(-0.0347996,0.7835922,0.1165352,1.0000000,-0.0000112,-0.0000006,0.0000112,0.9999840,0.0056647,0.0000005,-0.0056647,0.9999840)},
+{"lf_arm_JNT3",24,CF(-0.0172157,0.7291946,0.1165161,1.0000000,-0.0000138,-0.0000018,0.0000138,1.0000000,0.0000500,0.0000018,-0.0000500,1.0000000)},
+{"lf_arm_JNT4",25,CF(-0.0076694,0.8349991,0.1331978,1.0000000,0.0000086,0.0000011,-0.0000086,0.9999901,-0.0044695,-0.0000011,0.0044695,0.9999901)},
+{"lf_arm_JNT5",26,CF(-0.0013027,0.7784729,0.1158142,1.0000000,-0.0000036,-0.0000003,0.0000036,0.9999370,-0.0112291,0.0000003,0.0112291,0.9999370)},
+{"lf_arm_JNT6",27,CF(-0.0011597,0.8114471,0.1016426,1.0000000,0.0000020,0.0000001,-0.0000020,0.9997472,-0.0224852,-0.0000002,0.0224852,0.9997472)},
+{"lf_arm_JNT7",28,CF(-0.0033436,0.8443909,0.0715065,1.0000000,0.0000007,0.0000004,-0.0000006,0.9997805,-0.0209539,-0.0000004,0.0209539,0.9997805)},
+{"lf_arm_JNT8",29,CF(-0.0051556,0.7954788,0.0328903,1.0000000,0.0000024,-0.0000001,-0.0000024,0.9999012,-0.0140587,0.0000000,0.0140587,0.9999012)},
+{"lf_arm_JNT9",30,CF(-0.0056782,0.6532974,0.0024414,1.0000000,0.0000004,0.0000000,-0.0000004,0.9995163,-0.0310999,-0.0000000,0.0310999,0.9995163)},
+{"lf_arm_JNT10",31,CF(-0.0064983,0.6152344,-0.0313568,1.0000000,-0.0000012,0.0000001,0.0000012,1.0000000,0.0000098,-0.0000001,-0.0000098,1.0000000)},
+{"lf_arm_JNT11",32,CF(0.0000038,0.7524948,-0.0000229,1.0000000,-0.0000013,-0.0000012,0.0000013,1.0000000,0.0000005,0.0000012,-0.0000005,1.0000000)},
+{"rt_shoulder_JNT",7,CF(0.4609451,0.0694523,-0.0328293,0.0000003,0.9991578,-0.0410340,-1.0000000,0.0000001,-0.0000049,-0.0000049,0.0410340,0.9991578)},
+{"rt_arm_JNT1",34,CF(-0.0079021,0.4972382,0.0002289,1.0000000,0.0000027,-0.0000020,-0.0000028,0.9994589,-0.0328923,0.0000019,0.0328923,0.9994589)},
+{"rt_arm_JNT2",35,CF(0.0347900,0.7955627,-0.0003128,1.0000000,-0.0000076,0.0000011,0.0000076,0.9999844,-0.0055797,-0.0000011,0.0055797,0.9999844)},
+{"rt_arm_JNT3",36,CF(0.0172215,0.7392349,-0.0004196,1.0000000,0.0000262,-0.0000011,-0.0000262,1.0000000,0.0002170,0.0000012,-0.0002170,1.0000000)},
+{"rt_arm_JNT4",37,CF(0.0076542,0.8448029,-0.0004425,1.0000000,-0.0001135,-0.0000014,0.0001135,0.9999931,0.0037010,0.0000010,-0.0037010,0.9999931)},
+{"rt_arm_JNT5",38,CF(0.0013733,0.7909775,-0.0026054,1.0000000,-0.0000633,0.0000018,0.0000633,0.9999427,0.0107022,-0.0000024,-0.0107022,0.9999427)},
+{"rt_arm_JNT6",39,CF(0.0012932,0.8278275,-0.0039406,1.0000000,0.0001662,0.0000191,-0.0001666,0.9997734,0.0212897,-0.0000155,-0.0212897,0.9997734)},
+{"rt_arm_JNT7",40,CF(0.0033436,0.8771515,-0.0015640,1.0000000,0.0002175,-0.0000116,-0.0002171,0.9997381,0.0228873,0.0000166,-0.0228873,0.9997382)},
+{"rt_arm_JNT8",41,CF(0.0049686,0.8133163,-0.0002441,1.0000000,0.0003592,-0.0000242,-0.0003588,0.9999146,0.0130721,0.0000289,-0.0130721,0.9999147)},
+{"rt_arm_JNT9",42,CF(0.0053082,0.6273956,-0.0064087,1.0000000,0.0004138,-0.0000133,-0.0004132,0.9995388,0.0303648,0.0000258,-0.0303648,0.9995390)},
+{"rt_arm_JNT10",43,CF(0.0058975,0.5770721,-0.0030289,0.9999995,-0.0009882,0.0000112,0.0009882,0.9999974,0.0021065,-0.0000133,-0.0021065,0.9999979)},
+{"rt_arm_JNT11",44,CF(0.0000114,0.7329483,0.0000153,0.9999995,0.0009870,-0.0000145,-0.0009870,0.9999973,-0.0021066,0.0000124,0.0021066,0.9999978)},
+{"rt_leg_JNT1",3,CF(0.6440506,0.2786045,-0.0029907,0.9999678,0.0079849,0.0008687,-0.0080107,0.9993371,0.0355163,-0.0005845,-0.0355221,0.9993688)},
+{"rt_leg_JNT2",46,CF(0.0331802,0.9563119,0.0018158,0.9999484,-0.0100481,-0.0015161,0.0101116,0.9986851,0.0502581,0.0010091,-0.0502708,0.9987352)},
+{"rt_leg_JNT3",47,CF(0.0226593,0.8759587,0.0107040,0.9999936,-0.0035611,-0.0005216,0.0035744,0.9995985,0.0281081,0.0004213,-0.0281098,0.9996049)},
+{"rt_leg_JNT4",48,CF(0.0197983,0.9963760,0.0157700,0.9998727,0.0158468,0.0019122,-0.0157933,0.9995539,-0.0253511,-0.0023131,0.0253177,0.9996769)},
+{"rt_leg_JNT5",49,CF(0.0165787,0.9678087,-0.0159760,0.9998742,0.0157371,0.0019905,-0.0157489,0.9998575,0.0060802,-0.0018946,-0.0061108,0.9999796)},
+{"rt_leg_JNT6",50,CF(0.0176926,0.9823632,0.0016479,0.9999427,0.0106730,0.0008797,-0.0106240,0.9989770,-0.0439566,-0.0013480,0.0439447,0.9990332)},
+{"rt_leg_JNT7",51,CF(0.0235138,1.1047125,-0.0030670,0.9999304,0.0118009,0.0001601,-0.0117622,0.9975812,-0.0685078,-0.0009681,0.0685011,0.9976506)},
+{"rt_leg_JNT8",52,CF(0.0248642,1.0075519,0.0040131,0.9959438,-0.0894758,0.0094990,0.0899700,0.9888236,-0.1188836,0.0012443,0.1192560,0.9928629)},
+{"rt_leg_JNT9",53,CF(0.0322266,1.0786467,0.0002747,0.9974229,-0.0697311,0.0168886,0.0713838,0.9881467,-0.1359064,-0.0072115,0.1367617,0.9905779)},
+{"rt_leg_JNT10",54,CF(0.0240021,0.7113914,0.0019646,0.9935880,0.0834136,-0.0763224,-0.1098379,0.8721902,-0.4766760,0.0268064,0.4820026,0.8757597)},
+{"rt_leg_JNT11",55,CF(-0.0001602,0.3353348,0.0039635,0.9492016,0.3146685,0.0000002,-0.2958489,0.8924322,-0.3406439,-0.1071901,0.3233397,0.9401924)},
+{"rt_leg_JNT12",56,CF(0.0000076,0.5336723,-0.0042534,0.9761309,0.2171832,-0.0000006,-0.2023214,0.9093335,-0.3635640,-0.0789595,0.3548861,0.9315693)},
+{"rt_leg_JNT13",57,CF(0.0000153,0.5948792,0.0027504,1.0000000,0.0000002,-0.0000004,-0.0000002,1.0000000,0.0000023,0.0000004,-0.0000023,1.0000000)},
+{"lf_leg_JNT1",3,CF(-0.6440506,0.2786045,-0.0029907,1.0000000,0.0000000,0.0000000,-0.0000000,0.9993685,0.0355356,-0.0000000,-0.0355356,0.9993685)},
+{"lf_leg_JNT2",59,CF(-0.0331802,0.9559727,0.0017776,1.0000000,0.0000000,-0.0000000,-0.0000000,0.9987370,0.0502444,0.0000000,-0.0502444,0.9987370)},
+{"lf_leg_JNT3",60,CF(-0.0226517,0.8759484,0.0106888,1.0000000,-0.0000000,0.0000000,-0.0000000,0.9996053,0.0280955,-0.0000000,-0.0280955,0.9996053)},
+{"lf_leg_JNT4",61,CF(-0.0198059,0.9966249,0.0158234,1.0000000,-0.0000000,-0.0000000,0.0000000,0.9996803,-0.0252866,0.0000000,0.0252866,0.9996803)},
+{"lf_leg_JNT5",62,CF(-0.0165863,0.9677500,-0.0159760,1.0000000,0.0000000,0.0000001,-0.0000000,0.9999815,0.0060956,-0.0000001,-0.0060956,0.9999815)},
+{"lf_leg_JNT6",63,CF(-0.0177002,0.9824328,0.0017166,1.0000000,-0.0000000,-0.0000001,-0.0000000,0.9990329,-0.0439681,0.0000001,0.0439681,0.9990329)},
+{"lf_leg_JNT7",64,CF(-0.0234985,1.1053443,-0.0030212,1.0000000,0.0000000,0.0000001,0.0000000,0.9976497,-0.0685216,-0.0000001,0.0685216,0.9976497)},
+{"lf_leg_JNT8",65,CF(-0.0253448,0.9970421,0.0038834,1.0000000,-0.0000000,0.0000001,0.0000000,0.9928827,-0.1190971,-0.0000001,0.1190971,0.9928827)},
+{"lf_leg_JNT9",66,CF(-0.0326233,1.0755377,0.0008087,1.0000000,-0.0000000,-0.0000000,0.0000000,0.9909180,-0.1344680,0.0000000,0.1344680,0.9909180)},
+{"lf_leg_JNT10",67,CF(-0.0251236,0.7178059,0.0020447,1.0000000,-0.0000000,-0.0000001,0.0000000,0.8756886,-0.4828764,0.0000001,0.4828764,0.8756886)},
+{"lf_leg_JNT11",68,CF(0.0001450,0.3353233,0.0039406,0.9492013,0.3146697,0.0000003,-0.2958500,0.8924318,-0.3406440,-0.1071907,0.3233396,0.9401924)},
+{"lf_leg_JNT12",69,CF(-0.3188095,0.4280052,-0.0042477,0.2171793,-0.9761318,-0.0000001,0.9093341,0.2023175,-0.3635646,0.3548869,0.0789586,0.9315691)},
+}
+local plushOffset=V(0.0000744,0.3285513,0.0595703)
+local plushSkins={
+{"SK_Huggy.001","rbxassetid://11867185813","rbxassetid://11867254104",V(-0.0037976,13.6990051,-0.4481621),V(1.3676630,0.6525881,0.5488401),"f8f8f8",0.00},
+{"SK_Huggy.002","rbxassetid://11867186284","rbxassetid://11867207282",V(0.8731067,4.5672994,0.1811142),V(1.5551714,8.8140488,1.9509529),"a3a2a5",0.10},
+{"SK_Huggy.003","rbxassetid://11867185861","rbxassetid://11867192370",V(0.0134876,7.6813068,0.0615005),V(16.0327473,14.3718262,2.2489173),"a3a2a5",0.00},
+{"SK_Huggy.004","rbxassetid://11867186104","rbxassetid://11850426103",V(0.0000016,6.8656540,-0.1063766),V(18.6239700,13.7076864,2.2125101),"9fa1ac",0.00},
+{"SK_Huggy.005","rbxassetid://11867186455","rbxassetid://11867207282",V(0.8656235,13.6242409,0.1933518),V(2.6347818,2.9214768,1.6573242),"a3a2a5",0.10},
+{"SK_Huggy.006","rbxassetid://11867186450","rbxassetid://11867207282",V(-4.7669663,11.6701612,0.3782156),V(7.3853803,1.5852194,1.9811152),"a3a2a5",0.10},
+{"SK_Huggy.007","rbxassetid://11867186343","rbxassetid://11867207282",V(4.5508027,11.6180449,0.3837930),V(7.7845626,1.4161139,2.0056734),"a3a2a5",0.10},
+{"SK_Huggy.008","rbxassetid://11867186080","rbxassetid://11867207282",V(0.0070167,10.0584612,-0.0464592),V(3.2092838,3.0752747,2.4218972),"a3a2a5",0.10},
+{"SK_Huggy.009","rbxassetid://11867186368","rbxassetid://11867207282",V(-0.6302212,4.4736185,0.3465461),V(1.9856567,8.4818754,1.8979079),"a3a2a5",0.10},
+{"SK_Huggy.010","rbxassetid://11867186372","rbxassetid://11867207282",V(-1.0869387,13.8117142,0.2646217),V(1.9744622,3.1624467,1.6665900),"a3a2a5",0.10},
+{"SK_Huggy.011","rbxassetid://11867186251","rbxassetid://11867207282",V(-0.1921003,11.1391420,-0.0756645),V(2.5008864,2.3840172,2.2765801),"a3a2a5",0.10},
+}
+-- AnimSaves • 24 fps. Each frame has 70 records of 6 int16 values (translation x1000, axis-angle x10000).
+-- Zstd / Base64, numerical pose data only.
+local hugClips={
+intro={20,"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"},
+idle={26,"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"},
+charge={4,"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"},
+jump={5,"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"},
+jumpscare={5,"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"},
+walk={5,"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"},
+attack={5,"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"},
+}
+
+local plushReady,plushDone=false,false
+local plushParts={}
+local function fetchPlush()
+	local src=workspace:FindFirstChild("Huggy Wuggy")
+	local rig=src and src:FindFirstChild("StarterCharacter")
+	for i,p in plushParts do p:Destroy() plushParts[i]=nil end
+	plushReady=false plushDone=false
+	local remaining=#plushSkins
+	for i,row in plushSkins do
+		task.spawn(function()
+			local original=rig and rig:FindFirstChild(row[1],true)
+			local part=bundledMesh(row[2],row[1])
+			if not part and original and original:IsA("MeshPart") and original.MeshId==row[2] then
+				part=original:Clone()
+				if part then
+					for _,c in part:GetChildren() do
+						if c:IsA("SurfaceAppearance") then c:ClearAllChildren() else c:Destroy() end
+					end
+				end
+			end
+			if not part then
+				for attempt=1,2 do
+					local ok,p=pcall(function()
+						return game:GetService("AssetService"):CreateMeshPartAsync(Content.fromUri(row[2]))
+					end)
+					if ok and p then part=p break end
+					if attempt==1 then task.wait(.38) else warn("Morph GUI / "..row[1].." / "..tostring(p)) end
+				end
+			end
+			if part and not retired then
+				if part.TextureID=="" and not part:FindFirstChildOfClass("SurfaceAppearance") then
+					local appearance=typeof(script)=="Instance" and script:FindFirstChild("PlushMap"..(i<=4 and i or 2))
+					if appearance and appearance:IsA("SurfaceAppearance") then
+						part.Color=Color3.fromHex(row[6])
+						local copy=appearance:Clone()
+						if copy then copy.Parent=part else part.TextureID=row[3] end
+					else
+						part.TextureID=row[3]
+						part.Color=RGB(255,255,255)
+					end
+				end
+				plushParts[i]=part
+			elseif part then part:Destroy() end
+			remaining-=1
+			if remaining==0 then
+				plushReady=true
+				for j=1,#plushSkins do if not plushParts[j] then plushReady=false break end end
+				plushDone=true
+			end
+		end)
+	end
+end
+fetchPlush()
+local function hugRig(model,world,env)
+	local hug=env.hug
+	local parts,bones,posed,localPose={},{},{},{}
+	local node,k
+	local unitScale=10/plushHeight
+	local function scaled(cf) return cf.Rotation+cf.Position*k end
+	local function build()
+		node=solid(model,"RootPart",V(.25,.25,.25),CF(),RGB(0,0,0),mat)
+		node.Transparency=1 node.CastShadow=false model.PrimaryPart=node
+		parts[1]=node bones[0]=node
+		for i,r in plushRest do bones[i]=make("Bone",bones[r[2]],{Name=r[1],CFrame=scaled(r[3])}) end
+		for i,r in plushSkins do
+			local p=plushParts[i]:Clone()
+			p.Name=r[1] p.Size=r[5]*k p.Transparency=r[7]
+			p.CanCollide=false p.CanTouch=false p.CanQuery=false
+			p.CastShadow=i==3 or i==4 p.Massless=true p.Anchored=false
+			local offset=CF(r[4]*k)
+			p.CFrame=offset p.Parent=model
+			make("Motor6D",node,{Name="Bind"..i,Part0=node,Part1=p,C0=offset})
+			table.insert(parts,p)
+		end
+		make("AnimationController",model,{Name="PoseController"})
+	end
+	local function key(c,n)
+		if not c.data then
+			local encoder=game:GetService("EncodingService")
+			local decoded=encoder:DecompressBuffer(encoder:Base64Decode(buffer.fromstring(c[2])),Enum.CompressionAlgorithm.Zstd)
+			assert(buffer.len(decoded)==c[1]*840,"Animation size mismatch")
+			c.data=decoded
+			c.cache={}
+		end
+		if c.cache[n] then return c.cache[n] end
+		local data,out=c.data,table.create(70)
+		local read=buffer.readi16
+		for i=1,70 do
+			local j=(n*70+i-1)*12
+			local offset=V(read(data,j),read(data,j+2),read(data,j+4))*.00032855066
+			local r=V(read(data,j+6),read(data,j+8),read(data,j+10))*.0001
+			out[i]=CFrame.fromAxisAngle(unit(r,X),r.Magnitude)+offset
+		end
+		c.cache[n]=out
+		return out
+	end
+	local function layer(clip,q,w)
+		if w<.0001 then return end
+		local c=hugClips[clip]
+		local t=clamp(q,0,1)*(c[1]-1)
+		local a,b=key(c,math.floor(t)),key(c,math.ceil(t))
+		for i=1,70 do
+			local x=a[i]:Lerp(b[i],t%1)
+			localPose[i]=w>=1 and x or localPose[i]:Lerp(x,w)
+		end
+	end
+	local function arc(v,w)
+		local a,b=unit(v,X),unit(w,X)
+		local axis=a:Cross(b)
+		return CFrame.fromAxisAngle(unit(axis,Y),math.atan2(axis.Magnitude,a:Dot(b)))
+	end
+	-- Preserve the bind orientation of the eleven arm joints and solve the elbow in model space.
+	local function reach(first,side,point,amount,flair)
+		if amount<=0 then return end
+		local start=posed[first].Position
+		local finish=point/unitScale
+		local line=unit(finish-start,-Y)
+		local out=unit(plane(V(side*(1.15+flair),-.72,.85),line),Z)
+		local mid=(start+finish)*.5+out*math.sqrt(max(.035,3.54^2-(start-finish).Magnitude^2*.25))
+		local function sample(i)
+			if i<=4 then return start:Lerp(mid,i/4) end
+			return mid:Lerp(finish,(i-4)/5)
+		end
+		local carry
+		for j=0,10 do
+			local i=first+j
+			local here=sample(j)
+			if j<10 then
+				carry=arc(posed[i+1].Position-posed[i].Position,sample(j+1)-here)
+			end
+			local goal=CF(here)*carry*posed[i].Rotation
+			posed[i]=posed[i]:Lerp(goal,amount)
+		end
+	end
+	local run=0
+	local function render(t,dt)
+		local size=t.size or 1
+		local root=t.basis or CF()
+		if not node then k=size*unitScale build() end
+		local a=t.act or {}
+		local id,u=a.id,a.t or 0
+		local ph=((t.ph or 0)/tau)%1
+		local pace=t.pace or 0
+		local low=max(t.stance or 0,t.rest or 0)*(1-(a.weight or 0))
+		run=mix(run,ease((t.velocity or O).Magnitude/size,8.5,16.3),rate(dt,9))
+		layer("idle",(t.clock*24/148)%1,1)
+		layer("walk",ph,pace)
+		layer("charge",ph,pace*run)
+		layer("jumpscare",.03+.032*(1+sin(t.clock*1.93)),low*.81)
+		if t.air then layer("jump",.47+.065*sin(t.clock*6),.95) end
+		if a.clip then
+			if id=="Chase" then
+				local fall=ease(u,.86,1.215)
+				layer("charge",(u/.531)%1,a.weight*(1-fall))
+				layer("attack",a.q,a.weight*fall)
+			else layer(a.clip,a.q,a.weight) end
+		end
+		local bend=low*.78+(a.bend or 0)
+		local yaw=a.turn or 0
+		local crook=a.tilt or 0
+		posed[0]=CF(plushOffset)
+		local pelvis
+		for i,r in plushRest do
+			local origin=(i==46 or i==59) and pelvis or posed[r[2]]
+			local p=origin*r[3]*localPose[i]
+			if i==3 then
+				pelvis=p
+				p=CF(p.Position)*A(-bend*.32,yaw,0)*p.Rotation
+			elseif i>=4 and i<=7 then
+				p=CF(p.Position)*A(-bend*.17,0,crook*.17)*p.Rotation
+			elseif i==8 then
+				p=CF(p.Position)*A(bend*.68+(a.nod or 0),.08*sin(t.clock*1.5)-yaw*.23,crook*.6)*p.Rotation
+			elseif i==9 then
+				p=CF(p.Position)*A(-(a.gape or 0),0,0)*p.Rotation
+			end
+			posed[i]=p
+		end
+		local floor=min(posed[57].Y,posed[70].Y,posed[56].Y,posed[69].Y)
+		local lift=(a.lift or 0)
+		local dip=low*.63+(a.dip or 0)
+		local off=V(0,lift-dip+(.495-floor)*unitScale*(1-.32*run*pace),-(a.lean or 0))
+		if t.air then off=O end
+		local base=root*CF(off*size)*A(0,a.spin or 0,0)
+		local mouth=(posed[9].Position+unit(posed[8].Position-posed[9].Position,-Y)*.38)*unitScale+V(0,0,-.706)
+		for _,side in {-1,1} do
+			local hand=a.hands and a.hands[side]
+			if hand then
+				local target=hand.goal
+				if hand.world then target=base:PointToObjectSpace(hand.world)/size end
+				if hand.bite then target=target:Lerp(mouth+V(side*.37,-.35,-.25),hand.bite) end
+				reach(side<0 and 23 or 35,side,target,hand.w,hand.flair or 0)
+			end
+		end
+		local cf=base*scaled(posed[0])
+		if hug then node.CFrame=cf else model:PivotTo(cf) end
+		for i,r in plushRest do
+			local target=posed[i]
+			local parent=posed[r[2]]
+			if i>=46 and (dip>.001 or abs(yaw)>.001 or bend>.001) then
+				local f=ease(i<59 and i-46 or i-59,0,9)
+				local x=target.Position
+				local s=i<59 and 1 or -1
+				local delta=V(s*.58*sin(f*pi)*dip,f*dip,sin(f*pi)*dip*(-1.32)+(a.lean or 0)*f)
+				target=CF(x+delta/unitScale)*target.Rotation
+				posed[i]=target
+			end
+			bones[i].CFrame=scaled(parent:ToObjectSpace(target))
+		end
+		if hug then
+			hug.mouth=base*(mouth*size)
+			hug.left=base*(posed[32].Position*k)
+			hug.right=base*(posed[44].Position*k)
+			hug.lift=lift
+		end
+		return root:PointToObjectSpace(base*((posed[10].Position+posed[11].Position)*.5*k))/size
+	end
+	return render,parts,{}
+end
+local willowArt={ready=false,done=true}
+local function makeRig(kind,model,world,env)
+	if kind==9 then return hugRig(model,world,env) end
+	if kind==8 then return boiledRig(model,world,env) end
+	error("Unknown rig")
+end
+local ROOT = "Orgonator_Local_314"
+local prior = gui:FindFirstChild(ROOT)
+if prior then
+	local off=prior:FindFirstChild("Shutdown")
+	if off and off:IsA("BindableFunction") then
+		-- An interrupted older copy may never have assigned OnInvoke.
+		task.spawn(function() pcall(function() off:Invoke() end) end)
+	end
+	if prior.Parent then prior:Destroy() end
+end
+local hub=make("ScreenGui",gui,{Name=ROOT,ResetOnSpawn=false,DisplayOrder=48,IgnoreGuiInset=true})
+local ctrl=make("InputContext",hub,{Name="MorphSwitch",Priority=2600,Sink=true,Enabled=true})
+local toggle=bind(ctrl,"Transform","M")
+local quit=make("BindableFunction",hub,{Name="Shutdown"})
+local current,alive,wanted=nil,true,false
+local function stop()
+	local s=current
+	current=nil
+	if s then
+		Run:UnbindFromRenderStep(ROOT)
+		for _,c in s.conns do c:Disconnect() end
+		if s.cleanup then s.cleanup() end
+		s.map:Destroy()
+		s.ui:Destroy()
+		s.actions:Destroy()
+	end
+end
+local fallFX="action_falling.ogg"
+local riseFX="action_get_up.mp3"
+local landFX="action_jump_land.mp3"
+local swimFX="action_swim.mp3"
+local function start(char,hum,root,kind)
+	local cfg=getConfig(kind)
+	stop()
+	local cam=workspace.CurrentCamera
+	if not cam or not char.Parent then error("Камера или персонаж ещё не готовы") end
+	local map=make("Folder",workspace,{Name=ROOT})
+	local model=make("Model",map,{Name=cfg.id})
+	local ui=make("Frame",hub,{Name="Interface",BackgroundTransparency=1,Size=UDim2.fromScale(1,1)})
+	local ctx=make("InputContext",hub,{Name="MorphActions",Priority=2050,Sink=true,Enabled=true})
+	local session={kind=kind,character=char,map=map,ui=ui,actions=ctx,conns={}}
+	current=session
+	local function on(event,func) table.insert(session.conns,event:Connect(func)) end
+	local rng=Random.new()
+	local function rand(a,b) return rng:NextNumber(a,b) end
+	local saved={kind=cam.CameraType,sub=cam.CameraSubject,pose=cam.CFrame,focus=cam.Focus,fov=cam.FieldOfView,
+		mouse=UIS.MouseBehavior,icon=UIS.MouseIconEnabled}
+	local muted,actors,targets={},{},{}
+	local function vanish(m)
+		if muted[m] then return end
+		local data={}
+		for _,o in ipairs(m:GetDescendants()) do
+			if o:IsA("BasePart") or o:IsA("Decal") then data[o]=o.LocalTransparencyModifier end
+		end
+		muted[m]=data
+		for p in data do p.LocalTransparencyModifier=1 end
+	end
+	local function restore(m)
+		for p,v in pairs(muted[m] or {}) do if p.Parent then p.LocalTransparencyModifier=v end end
+		muted[m]=nil
+	end
+	local overlay=make("ColorCorrectionEffect",cam,{Name="MorphContrast",Saturation=-.2,Contrast=.08})
+	local hasPack,pack=pcall(function() return Starter:GetCoreGuiEnabled(Enum.CoreGuiType.Backpack) end)
+	session.cleanup=function()
+		for m in muted do restore(m) end
+		overlay:Destroy()
+		if cam.Parent then
+			if saved.sub and saved.sub.Parent then cam.CameraSubject=saved.sub end
+			cam.CameraType=saved.kind
+			cam.CFrame=saved.pose
+			cam.Focus=saved.focus
+			cam.FieldOfView=saved.fov
+		end
+		UIS.MouseBehavior=saved.mouse
+		UIS.MouseIconEnabled=saved.icon
+		if hasPack and pack then pcall(function() Starter:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack,true) end) end
+	end
+	if hasPack and pack then pcall(function() Starter:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack,false) end) end
+	vanish(char)
+	-- The user's two source props stay untouched in Edit. Hide their local duplicates until reset.
+	local propRig=workspace:FindFirstChild("SpringTrap RIG")
+	local propAxe=workspace:FindFirstChild("Fire Axe")
+	if propRig and propRig:FindFirstChild("SpringHead",true) then vanish(propRig) else propRig=nil end
+	if propAxe and propAxe:IsA("MeshPart") and propAxe.MeshId:find("584242807",1,true) then
+		muted[propAxe]={[propAxe]=propAxe.LocalTransparencyModifier}
+		propAxe.LocalTransparencyModifier=1
+	else propAxe=nil end
+	on(char.DescendantAdded,function(o)
+		if muted[char] and muted[char][o]==nil and (o:IsA("BasePart") or o:IsA("Decal")) then
+			muted[char][o]=o.LocalTransparencyModifier
+			o.LocalTransparencyModifier=1
+		end
+	end)
+	on(hub.AncestryChanged,function()
+		if not hub:IsDescendantOf(gui) and current==session then stop() end
+	end)
+	on(hum.Died,function() if current==session then stop() end end)
+	local rp=RaycastParams.new()
+	rp.FilterType=Enum.RaycastFilterType.Exclude
+	rp.RespectCanCollide=true
+	rp.IgnoreWater=true
+	local function filter()
+		local list={map,char}
+		if propRig then table.insert(list,propRig) end
+		if propAxe then table.insert(list,propAxe) end
+		for h in actors do if h.Parent then table.insert(list,h.Parent) end end
+		rp.FilterDescendantsInstances=list
+	end
+	local dirty=true
+	local function track(o)
+		if o:IsA("Humanoid") and o~=hum and o.Parent and o.Parent:IsA("Model")
+			and o.Parent~=propRig and not o:IsDescendantOf(map) then
+			actors[o]=true
+			dirty=true
+		end
+	end
+	for _,o in ipairs(workspace:GetDescendants()) do track(o) end
+	on(workspace.DescendantAdded,track)
+	on(workspace.DescendantRemoving,function(o) if actors[o] then actors[o]=nil dirty=true end end)
+	filter()
+	local function cast(p,d) return workspace:Raycast(p,d,rp) end
+	local contact=cast(root.Position+Y*.6,-Y*24)
+	local pos=retainedPosition or (contact and contact.Position or root.Position-Y*3)
+	retainedPosition=nil
+	local up=Y
+	local view=tangent(cam.CFrame.LookVector,Y)
+	local facing=view
+	local basis=frame(pos,facing,up)
+	local heading=view
+	local size=cfg.size
+	local crawl,prone,running=false,0,false
+	local tvIn,voxEnd=nil,0
+	local autoIntro=cfg.Intro
+	local stance,rest,pace,ph,clock,noise,shake=0,0,0,0,0,0,0
+	local velocity,air,flight,airTime=O,not contact,O,0
+	local guideUntil=0
+	local crouch,sit,orbit=false,false,false
+	local lastSafe=pos
+	session.where=function() return air and lastSafe or pos end
+	local act
+	local times,keys,training,fx={},{},{},{}
+	local combo,lastHit=0,-5
+	local tint=RGB(101,9,16)
+	local tree=kind==10 and {low=false,flux=0,laugh=-20,mouth=pos,height=0} or nil
+	local hug=kind==9 and {low=false,flux=0} or nil
+	local boil=kind==8 and {low=false,flux=0} or nil
+	local day=kind==7 and {small=cfg.DaySmall,feet={},low=false} or nil
+	if day then
+		session.where=function()
+			if not cast(pos+Y*6,-Y*24) then return contact and contact.Position or root.Position-Y*3 end
+			return pos
+		end
+	end
+	local function sound(id,vol,speed,style)
+		if not cfg.Sound then return end
+		local src=make("Sound",map,{Name=cfg.id.."_"..(style or "Foley"),SoundId="rbxasset://sounds/"..id,Volume=vol,PlaybackSpeed=speed})
+		if style then
+			make("EqualizerSoundEffect",src,{LowGain=style=="glass" and -15 or 3,MidGain=-2,HighGain=style=="glass" and 7 or -4})
+			make("ReverbSoundEffect",src,{DecayTime=style=="voice" and 2.4 or 1.16,Density=.7,Diffusion=.84,WetLevel=-10,DryLevel=-1})
+			if style=="voice" then
+				make("DistortionSoundEffect",src,{Level=.35})
+				make("EchoSoundEffect",src,{Delay=.159,Feedback=.32,WetLevel=-10})
+			end
+		end
+		src:Play()
+		Debris:AddItem(src,style=="glass" and max(7,cfg.TVDelay+1) or 5)
+		return src
+	end
+	local stepBank={}
+	local ring
+	local footIndex={0,0}
+	if cfg.MetalVolume>0 then
+		for i=1,4 do
+			local id=i%2==1 and "9118240078" or "9118242144"
+			local soundPart=make("Sound",map,{Name="DampedSteel",SoundId="rbxassetid://"..id,Volume=0})
+			make("EqualizerSoundEffect",soundPart,{LowGain=1.3,MidGain=-2,HighGain=-11.5})
+			make("ReverbSoundEffect",soundPart,{DecayTime=.52,Density=.84,Diffusion=.9,DryLevel=-1,WetLevel=-15.5})
+			stepBank[i]=soundPart
+		end
+	end
+	if stepBank[1] then
+		ring=make("Sound",map,{Name="SteelFriction",SoundId="rbxassetid://9116673678",Volume=0})
+		make("EqualizerSoundEffect",ring,{LowGain=-10,MidGain=-2,HighGain=-8})
+	end
+	session.audio=function(enabled)
+		cfg.Sound=enabled
+		if day and day.mute then day.mute(enabled) end
+		for _,src in ipairs(map:GetChildren()) do
+			if src:IsA("Sound") and not enabled then src:Stop() end
+		end
+	end
+	local function footfall(i)
+		if not cfg.Sound then return end
+		if (kind==1 or kind==3) and i<=2 and stance<.61 then sound(landFX,.16,.52,"body") end
+		if not stepBank[1] then return end
+		local side=(i-1)%2+1
+		footIndex[side]=1-footIndex[side]
+		local src=stepBank[side+footIndex[side]*2]
+		local gain=cfg.MetalVolume*(i>2 and .24 or side==1 and 1 or .82)*(stance>.6 and .76 or 1)
+		if src.IsLoaded then
+			src:Stop()
+			src.PlaybackSpeed=(side==1 and .728 or .825)*rand(.962,1.043)*(i>2 and 1.21 or 1)
+			src.Volume=gain
+			src.TimePosition=.008
+			src:Play()
+		else
+			sound(landFX,gain*.53,.57,"body")
+		end
+		if i<=2 and ring and ring.IsLoaded then
+			ring:Stop()
+			ring.Volume=gain*(i==1 and .39 or .265)
+			ring.PlaybackSpeed=rand(.76,.895)
+			ring.TimePosition=.028
+			ring:Play()
+		end
+	end
+	local function impact(big)
+		shake=max(shake,big and 1.23 or .38)
+		noise=max(noise,big and .63 or .19)
+		sound(landFX,big and .56 or .31,big and .45 or .78,"body")
+		if big then sound("impact_explosion_03.mp3",.29,.58,"body") end
+	end
+	local function effect(p,life,run)
+		fx[#fx+1]={p=p,life=life,t=0,run=run}
+	end
+	local function shards(at,normal,count,color)
+		for i=1,count do
+			local vel=normal*rand(3,14)+V(rand(-9,9),rand(-6,8),rand(-9,9))
+			local sz=V(rand(.035,.12),rand(.03,.14),rand(.18,1))
+			local p=solid(map,"Splinter",sz,CF(at),i%4==0 and black or color,i%4==0 and metal or neon,"w")
+			effect(p,rand(.25,.68),function(t,age)
+				local loc=at+vel*age-Y*18*age^2
+				p.CFrame=CFrame.lookAt(loc,loc+vel-Y*36*age)*A(0,0,age*8)
+				p.Transparency=t*t
+			end)
+		end
+	end
+	local function wave(ctr,normal,r,color,life)
+		local base=frame(ctr,tangent(-Z,normal),normal)
+		local n=28
+		for i=1,n do
+			local ang=i*tau/n
+			local p=solid(map,"Wave",V(1,.05,.06),base,color,neon)
+			effect(p,life,function(t)
+				local d=.4+r*(1-(1-t)^2)
+				p.CFrame=base*A(0,ang,0)*CF(0,.15+t*.26,-d)
+				p.Size=V(d*.216,.08*(1-t)+.014,.055)
+				p.Transparency=t
+			end)
+		end
+	end
+	local wetEnd=0
+	local stains,slot={},0
+	local drip={[-1]=0,[1]=0}
+	local function stain(contact,diameter,angle)
+		if not contact then return end
+		local n=contact.Normal
+		local cf=frame(contact.Position+n*rand(.014,.034),tangent(-Z,n),n)*A(0,angle,0)
+		local col=RGB(math.floor(rand(78,116)),5,13)
+		slot=slot%(tree and 68 or 138)+1
+		local item=stains[slot]
+		if not item then
+			local p=solid(map,"BloodPool",V(.08,.018,.08),cf,col,mat,"o")
+			p.CastShadow=false
+			item={part=p}
+			stains[slot]=item
+		end
+		local p=item.part
+		p.CFrame=cf p.Color=col p.Transparency=.04
+		p.Size=V(.07,.016,.07)
+		item.start=clock item.life=rand(16,23)
+		item.target=V(diameter*rand(.39,.84),.027,diameter)
+	end
+	local function dryBlood()
+		for _,item in stains do
+			if item.start then
+				local age=clock-item.start
+				if age<.91 then item.part.Size=item.target*max(.04,ease(age,0,.79)^.36)
+				elseif age>=item.life then item.part.Transparency=1 item.start=nil
+				elseif age>item.life-3 then item.part.Transparency=.04+.96*ease(age,item.life-3,item.life) end
+			end
+		end
+	end
+	local function spray(ctr,normal,power)
+		power=power or 1
+		wetEnd=clock+10
+		sound("impact_water.mp3",.39*power,rand(.67,.89),"body")
+		sound(swimFX,.29*power,rand(.98,1.42))
+		local floor=cast(ctr+Y*.42,-Y*(tree and 400 or 40))
+		if floor then
+			stain(floor,power*4.55,clock)
+			for i=1,7 do
+				local dir=V(cos(i*2.4),0,sin(i*2.4))
+				stain(cast(floor.Position+Y*2+dir*power*rand(.45,3.54),-Y*4),power*rand(.25,1.67),i)
+			end
+		end
+		local n=math.min(math.floor((tree and 13 or 23)*power),max(0,215-#fx))
+		for j=1,n do
+			local angle=j*2.39996+clock
+			local v=V(cos(angle),0,sin(angle))*rand(8,21)*power+normal*rand(11,26)*power
+			local w=(tree and rand(.069,.144) or rand(.11,.245))*power
+			local col=j%3==0 and RGB(190,12,16) or RGB(127,5,12)
+			local p=solid(map,"Blood",V(1.7*w,2.1*w,2*w),CF(ctr),col,mat,(tree or j%3==0) and "o" or nil)
+			p.CastShadow=false
+			local a=make("Attachment",p,{Position=X*w})
+			local b=make("Attachment",p,{Position=-X*w})
+			local tr=make("Trail",p,{Attachment0=a,Attachment1=b,FaceCamera=true,MinLength=.021,Lifetime=rand(.34,.58),
+				Color=ColorSequence.new(col,RGB(81,4,8)),Transparency=NumberSequence.new(.01,.83),WidthScale=NumberSequence.new(1,.09)})
+			local last=ctr
+			local done=false
+			effect(p,tree and 1.858 or 2.35,function(k,t)
+				if done then return end
+				local point=ctr+v*t-Y*(21*t*t)
+				local contact=cast(last,point-last)
+				if contact or t>1.75 then
+					done=true tr.Enabled=false p.Transparency=1
+					if contact then stain(contact,w*rand(2,5),angle) end
+				else
+					p.CFrame=CF(point)*A(angle+t*6,angle,t*4)
+					last=point
+				end
+			end)
+		end
+	end
+	local function panel(parent,name,x,y,w,h,color,alpha)
+		return make("Frame",parent,{Name=name,Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),
+			BorderSizePixel=0,BackgroundColor3=color or black,BackgroundTransparency=alpha or 0})
+	end
+	local paper,dim,ink=RGB(249,239,216),RGB(192,190,185),RGB(14,15,20)
+	local function label(parent,x,y,w,h,txt,size,col,align)
+		return make("TextLabel",parent,{Name="Label",Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),Text=txt,
+			TextColor3=col or paper,BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=size,
+			TextXAlignment=align or Enum.TextXAlignment.Center})
+	end
+	local function place(f,x,y,u,v)
+		f.AnchorPoint=Vector2.new(x,y)
+		f.Position=UDim2.new(x,u,y,v)
+	end
+	local left,right=Enum.TextXAlignment.Left,Enum.TextXAlignment.Right
+	local guide=label(ui,0,0,680,54,cfg.tip,13,paper)
+	guide.Visible=false guide.TextStrokeTransparency=.2
+	place(guide,.5,1,0,-18)
+	local list={{"Slash",.63},{"Lance",2.16},{"Devour",3.9},{"Stomp",2.85},{"Dash",1.94},{"Hook",2.4},{"Rend",3.1}}
+	local msg=label(ui,0,0,470,25,"",14,core)
+	msg.TextStrokeTransparency=.38 msg.Visible=false
+	place(msg,.5,1,0,-106)
+	local expires=0
+	local function notify(txt,time) msg.Text=txt expires=clock+(time or 1.65) end
+	local bands={}
+	for i=1,13 do
+		local bar=panel(ui,"Flicker",0,0,0,0,(i%3==0 and core or black),.94)
+		bar.Visible=false
+		bands[i]=bar
+	end
+	local function hud()
+		guide.Visible=clock<guideUntil
+		msg.Visible=clock<expires and not orbit and not guide.Visible
+		for i,p in bands do
+			p.Visible=noise>.1 and i<=noise*15
+			if p.Visible then
+				p.Size=UDim2.new(rand(.08,1.1),0,0,rand(1,6))
+				p.Position=UDim2.fromScale(rand(-.12,.73),rand(0,1))
+				p.BackgroundTransparency=1-.18*noise
+			end
+		end
+	end
+	local function practice(single,direction)
+		if air then notify("Поставь манекены с пола") return end
+		if not single then
+			for _,m in training do
+				local d=targets[m]
+				if d and d.body then d.body:Destroy() end
+				muted[m]=nil
+				targets[m]=nil
+				m:Destroy()
+			end
+			table.clear(training)
+		end
+		local dir=tangent(direction or ((day or boil or hug or tree) and facing or view),Y)
+		for i=1,(single and 1 or cfg.PracticeCount) do
+			local k=math.floor(i/2)*(i%2==0 and -1 or 1)
+			local p
+			if tree then
+				p=pos+dir*size*(3.25+abs(k)*.57)+dir:Cross(Y)*(k*size*1.41)
+			elseif (boil or hug) then
+				p=pos+dir*size*(3.52+abs(k)*.25)+dir:Cross(Y)*(k*size*1.632)
+			elseif day then
+				p=pos+dir*(math.min(2.42*size,640)+abs(k)*.122*size)+dir:Cross(Y)*(k*size*.715)
+			elseif kind==5 and single then
+				p=pos+dir*3.96*size
+			elseif kind==5 then
+				p=pos+dir*(11.94+abs(k)*.645)+dir:Cross(Y)*(k*6.92)
+			elseif kind==3 then
+			p=pos+dir*(single and 2.92*size or math.min(14.8,4.42*size)+abs(k)*.49*size)+dir:Cross(Y)*(single and 1.37*size or k*2.39*size)
+			elseif kind==6 then
+				p=pos+dir*size*3.905+dir:Cross(Y)*(k*size*3.085)
+			elseif kind==4 then
+				p=pos+dir*(4.15*size+abs(k)*1.3)+dir:Cross(Y)*(k*5.15)
+			elseif kind==1 then
+				p=pos+dir*(8.1*size+abs(k)*1.57)+dir:Cross(Y)*(k*5.25)
+			else
+			p=pos+dir*((single and .48*size or 12.3)+abs(k)*2)+dir:Cross(Y)*(single and -1.02*size or k*8.15)
+			end
+			local floor=day and cast(p+Y*max(8,size*.54),-Y*max(20,size*1.6)) or cast(p+Y*4,-Y*11)
+			if not floor and day and day.extension then floor=day.extension(p) end
+			if not floor or (not day and cast(pos+Y*2.7,p-pos)) then continue end
+			local m,waist,joints=trainee(1+(i-1)%3,floor.Position,dir)
+			m.Name=single and "ArrivalDummy" or "Dummy"..i
+			m.Parent=map
+			targets[m]={m=m,part=waist,hp=100,dummy=true,joints=joints,phase=i*2.293}
+			if single then return targets[m] end
+			table.insert(training,m)
+		end
+		if (boil or hug or tree) and #training>0 then return end
+		notify(#training==0 and "Нужно свободное место перед собой" or "Манекены готовы    /    X  поставить заново")
+	end
+	on(Run.PreSimulation,function()
+		if menuOpen then return end
+		for _,d in targets do
+			if not d.joints or d.body or not d.m.Parent then continue end
+			local j=d.joints
+			local t=clock*2.26+d.phase
+			local alarm=1-clamp(((pos-d.part.Position).Magnitude-3)/26,0,1)
+			local turn=clamp(d.part.CFrame:VectorToObjectSpace(unit(pos-d.part.Position,-Z)).X,-.65,.65)
+			if j.Neck then j.Neck.Transform=A(.26*alarm+.036*sin(t),-turn+.11*cos(.51*t),.057*cos(t*.62)) end
+			if j.Waist then j.Waist.Transform=A(.048*alarm+.035*cos(t),.077*sin(t*.71),.029*sin(t*.49)) end
+			for _,s in ipairs({"Left","Right"}) do
+				local sign=s=="Left" and -1 or 1
+				local arm,fore=j[s.."Shoulder"],j[s.."Elbow"]
+				if arm then arm.Transform=A(.13*alarm+.084*sin(t+sign),0,sign*(.095+alarm*.1)) end
+				if fore then fore.Transform=A(.195+.23*alarm+.109*cos(t+sign),0,0) end
+			end
+		end
+	end)
+	local function refresh()
+		if dirty then filter() dirty=false end
+		for h in actors do
+			local m=h.Parent
+			if not m or not m:IsA("Model") or m==char or h.Health<=0 then continue end
+			local p=h.RootPart or m:FindFirstChild("Torso") or m:FindFirstChild("UpperTorso")
+			if p and p:IsA("BasePart") and (p.Position-pos).Magnitude<=(day and 9*size or 90) and not targets[m] then
+				targets[m]={m=m,part=p,h=h,hp=100}
+			end
+		end
+		for m,d in targets do
+			if not m.Parent or not d.part.Parent or (d.h and (not actors[d.h] or d.h.Health<=0)) or
+				(not d.body and not d.dummy and (d.part.Position-pos).Magnitude>(day and 10*size or 115)) then
+				if d.body then d.body:Destroy() end
+				restore(m)
+				targets[m]=nil
+			end
+		end
+	end
+	local function copy(d)
+		if d.body then return end
+		local body=make("Model",map,{Name="Echo"})
+		local c=d.part.CFrame
+		d.skin={}
+		for _,p in ipairs(d.m:GetDescendants()) do
+			if not p:IsA("BasePart") or p.Transparency>=.995 or #d.skin>=52 or p.Size.Magnitude>24 then continue end
+			local ok,q=pcall(function() return p:Clone() end)
+			if not ok or not q then continue end
+			for _,kid in ipairs(q:GetChildren()) do
+				if not (kid:IsA("DataModelMesh") or kid:IsA("Decal") or kid:IsA("SurfaceAppearance") or kid:IsA("FaceControls")) then kid:Destroy()
+				else kid:ClearAllChildren() end
+			end
+			q.Anchored=true q.CanCollide=false q.CanQuery=false q.CanTouch=false q.LocalTransparencyModifier=0
+			q.Parent=body
+			local offset=c:ToObjectSpace(p.CFrame)
+			local id=p.Name
+			local limb=(id:find("Arm") or id:find("Hand") or id:find("Cuff")) and 1
+				or (id:find("Leg") or id:find("Foot") or id:find("Sole")) and 2 or 0
+			local sign=id:find("Left") and -1 or id:find("Right") and 1 or 0
+			table.insert(d.skin,{q,offset,p.Transparency,rand(-1,1),offset.Position.X,limb*sign})
+		end
+		vanish(d.m)
+		d.body=body
+		d.cf=c
+	end
+	local function release(d)
+		if d.body then d.body:Destroy() end
+		d.day=nil d.body=nil d.skin=nil d.mode=nil d.endPose=nil d.kick=nil d.bleed=nil d.nextDrop=nil
+		restore(d.m)
+	end
+	local function nearby(reach,dot,forward,all)
+		local pick,best,found=nil,math.huge,{}
+		local eye=pos+up*(tree and (tree.height+2.7*size) or mix(3.35,1.3,stance))
+		for _,d in targets do
+			if d.hp<=0 or not d.part.Parent or d.mode=="held" then continue end
+			local diff=d.part.Position-eye
+			local l=diff.Magnitude
+			local aim=unit(diff,forward):Dot(forward)
+			if l>reach or (aim<dot and l>3.1) or cast(eye,diff) then continue end
+			if all then table.insert(found,d) if #found>=14 then break end
+			else
+				local score=l*.3+(1-aim)*14
+				if score<best then best=score pick=d end
+			end
+		end
+		if all then return found end
+		return pick
+	end
+	local function fly(g,age)
+		if not g.rest and age>g.age then
+			local dt=age-g.age
+			g.age=age
+			local delta=g.v*dt-Y*(25*dt*dt)
+			local hitWall=cast(g.cf.Position,delta)
+			local rot=g.spin*dt
+			g.cf*=A(rot.X,rot.Y,rot.Z)
+			g.v-=Y*50*dt
+			if hitWall then
+				local n=hitWall.Normal
+				local q=hitWall.Position
+				g.cf=g.cf.Rotation+q+n*.445
+				g.v=(g.v-n*2*g.v:Dot(n))*.32
+				g.spin*=.48
+				if n.Y>.52 then
+					stain(hitWall,rand(.69,1.783),clock)
+					if g.bounced or g.v.Magnitude<3 then g.rest=true end
+					g.bounced=true
+				end
+			else g.cf+=delta end
+		end
+		return g.cf
+	end
+	local function hit(d,dmg,mode,dir)
+		if not d or not targets[d.m] or d.hp<=0 then return end
+		copy(d)
+		if (boil or hug or tree) then d.split=nil end
+		d.hp=max(0,d.hp-dmg)
+		d.mode=mode d.since=clock d.origin=d.cf
+		d.force=dir
+		if day or boil or hug or tree or kind==5 or (kind==3 and act and act.id=="Kick") or kind==6 then return end
+		if d.hp<=0 then
+			if mode~="held" then spray(d.cf.Position,up,1.12) else spray(d.cf.Position,up,.49) end
+		end
+		if d.hp>0 then spray(d.cf.Position,up,.42) end
+		impact(mode=="held" or d.hp==0)
+	end
+	local function echoes()
+		for _,d in targets do
+			if not d.body then continue end
+			local t=clock-d.since
+			local fade,bend=0,0
+			if (day or boil or hug or tree) and d.mode=="sky" then
+				bend=.61+.37*sin(t*16.1+(d.phase or 0))
+			elseif d.mode=="held" then
+				local holder=act or tvIn
+				if holder and (holder.prey==d or holder.other==d) then
+					d.cf=kind==1 and holder.grip or d.origin:Lerp((holder.other==d and holder.grip2 or holder.grip) or d.origin,ease(t,0,.09))
+					bend=kind==1 and (.086+.284*(1-ease(t,.32,.719))) or kind==5 and (.79+.31*sin(t*16)*math.exp(-t*1.76)-.3*ease(t,.51,.99)) or .86+sin(t*22)*.16
+				else
+					d.mode="fall" d.since=clock d.origin=d.cf
+				end
+			elseif d.hp>0 then
+				local dur=.42
+				if t>=dur then release(d) continue end
+				bend=sin(pi*(t/dur)^.55)
+				d.cf=d.origin:Lerp(d.part.CFrame,ease(t,0,dur))*CF(0,-.52*bend,.36*bend)*A(-.57*bend,.06*sin(t*34),0)
+			else
+				if (boil or hug or tree) and d.mode=="swallowed" then
+					fade=ease(t,0,.13)
+					d.cf=d.origin:Lerp(CF((boil or hug or tree).mouth or d.origin.Position)*d.origin.Rotation,.94)
+				elseif tree and d.mode=="drift" then
+					local u=ease(t,0,.84)
+					bend=.61-.44*u
+					d.cf=d.origin+(d.day or O)*u+Y*(1.72*sin(pi*u)-1.04*u)
+					fade=ease(t,.18,.79)
+				elseif d.mode=="pinned" then
+					bend=.083
+					fade=ease(t,2.1,2.87)
+					d.cf=d.origin+Y*(.121*sin(t*34)*math.exp(-t*8))
+				elseif d.mode=="burst" then
+					bend=1 fade=kind==5 and ease(t,2.77,3.674) or ease(t,1.42,2.25)
+				else
+					if not d.endPose then
+					local delta=unit(plane(d.force,Y),-Z)*(d.mode=="fall" and 9 or d.mode=="topple" and 2.67 or 3.5)
+						local wall=cast(d.origin.Position,delta)
+						if wall then delta=delta.Unit*max(0,wall.Distance-1.6) end
+						local goal=d.origin.Position+delta
+						local fl=cast(goal+Y*1.6,-Y*40)
+					local floorPos=fl and fl.Position+Y*.64 or goal-Y*7
+					d.endPose=CF(floorPos)*d.origin.Rotation*A(pi/2,0,.28)
+					if d.mode=="topple" then
+						d.endPose=CF(floorPos)*d.origin.Rotation*A(1.524,.022,.104)
+					end
+					end
+					local k=clamp(t/.63,0,1)
+				d.cf=d.origin:Lerp(d.endPose,k)+Y*(sin(k*pi)*(d.mode=="crush" and .14 or d.mode=="topple" and .643 or 2.65))
+					bend=1.1-.55*k
+					fade=ease(t,1.95,2.7)
+				end
+				if t>cfg.RespawnEcho then
+					d.hp=100 d.endPose=nil release(d) continue
+				end
+			end
+			if d.bleed and t<1.216 and t>=d.nextDrop and #fx<165 then
+				d.nextDrop=t+.111
+				local at=d.cf*d.bleed
+				local dir=d.cf.UpVector
+				local velocity=dir*(8.971-4*t)+Y*rand(1,3)+V(rand(-1.91,1.91),0,rand(-1.61,1.61))
+				local droplet=solid(map,"Blood",V(.107,.102,.32),CF(at),RGB(111,4,10),mat,"o")
+				local prev=at
+				effect(droplet,1.049,function(u,age)
+					if droplet.Transparency>=1 then return end
+					local p=at+velocity*age-Y*(20.2*age*age)
+					local hitFloor=cast(prev,p-prev)
+					if hitFloor then
+						droplet.Transparency=1
+						stain(hitFloor,rand(.236,.468),clock)
+					elseif (p-prev).Magnitude>.0001 then droplet.CFrame=CFrame.lookAt(p,prev) end
+					prev=p
+				end)
+			end
+			for _,s in d.skin do
+				local p,off=s[1],s[2]
+				local v=off.Position
+
+				if s.chunk then
+					p.CFrame=fly(s.chunk,t)*s.offset
+				elseif d.mode=="burst" then
+					local life=clamp(t/1.21,0,1)
+					local delta=V((s[4]*4+math.sign(v.X)*4.5)*life,abs(s[4])*4.75*sin(life*pi),5*s[4]*life)
+					if kind==3 and not d.kick and (p.Name=="Head" or p.Name=="Face") then delta+=Y*(13.7*sin(pi*life)) end
+					local loc=d.origin*(v+delta)
+					if (boil or hug or tree) and d.split then loc-=d.split*(v.Y>.16 and 1 or -1)*ease(life,0,.388) end
+					if (day or boil or hug or tree) and d.day then
+						local drift=d.day*life
+						loc+=drift+V(s[4]*life,abs(s[4])*sin(pi*life),math.sign(v.X)*life)*min(15,size*.18)
+					end
+					if kind==3 and d.kick then loc+=d.force*(life*13.4)+Y*4.3*sin(pi*life) end
+					if not s.floor then
+						local floor=cast(d.origin.Position+Y,-Y*(tree and 400 or 30))
+						s.floor=floor and floor.Position.Y+.41 or d.origin.Position.Y-2.4
+					end
+					local y=mix(loc.Y,s.floor,life*life)
+					p.CFrame=CF(loc.X,max(s.floor,y),loc.Z)*d.origin.Rotation*A(4.5*life,life*s[4]*7.3,s[4]*life*5.7)*off.Rotation
+				elseif s[6]~=0 then
+					local arm=abs(s[6])==1
+					local side=math.sign(s[6])
+					local pivot=V((arm and 1.21 or .51)*side,arm and .67 or -.89,0)
+					local swing=bend*((arm and .62 or .24)+.19*side+.13*sin(t*7+side))
+					local flop=bend*side*(arm and .485 or .158)
+					p.CFrame=d.cf*CF(pivot)*A(swing,0,flop)*CF(-pivot)*off
+				else
+					p.CFrame=d.cf*off
+				end
+				p.Transparency=mix(s[3],1,fade)
+			end
+		end
+	end
+	local feet={}
+	local function drop(jump)
+		flight=plane(velocity,Y)+Y*(jump and 34 or 0)
+		air=true airTime=0
+	end
+	local function trimWall(delta,height,gap)
+		if delta.Magnitude<.0001 then return delta,false end
+		local wall=cast(pos+Y*height,delta.Unit*(delta.Magnitude+gap))
+		if not wall or wall.Normal.Y>=.58 then return delta,false end
+		local normal=unit(plane(wall.Normal,Y),-delta.Unit)
+		local into=min(0,normal:Dot(delta))
+		return delta-normal*into,into<-.00001
+	end
+	local function move(dt,wish,sprint)
+		if tree then tree.fly(dt,wish,sprint) return end
+		if day then
+			local speed=(act and 0 or crouch and cfg.Crawl or sprint and cfg.Sprint or cfg.Walk)*size
+			velocity=velocity:Lerp(wish*speed,rate(dt,act and 4 or 1.53))
+			local delta=velocity*dt
+			delta=trimWall(delta,3.8*size,.84*size)
+			local dest=pos+delta
+			local floor=cast(dest+Y*size*.52,-Y*size*1.23)
+			if not floor and day.extension then floor=day.extension(dest) end
+			if floor and floor.Normal.Y>.47 then
+				pos=dest+Y*(floor.Position.Y-dest.Y)*rate(dt,5)
+				lastSafe=pos air=false
+				ph+=delta.Magnitude*tau/(size*2.72)
+			else velocity=O end
+			return
+		end
+		local style=act and act.id or ""
+		local dash=style=="Dash" and act.t<.31
+		local speed=crouch and cfg.Crawl or cfg.Walk
+		if sprint then speed=crouch and speed*1.4 or cfg.Sprint end
+		if kind~=2 and kind~=5 and act then speed=0 end
+		if style=="Skewer" then speed=0 end
+		if style=="Lance" or style=="Devour" or style=="Hook" or style=="Rend" or style=="Stomp" then speed*=.12 end
+		if style=="Slash" then speed*=kind==5 and .26 or .76 end
+		if sit and wish.Magnitude>.01 then sit=false end
+		if sit then speed=0 end
+		if not boil and not hug and kind~=5 and not sprint and not act and not crouch and not air then
+			speed*=1.025-.209*cos(2*ph-3.66)-.074*sin(ph)
+		end
+		if hug and act and act.glide then
+			velocity=act.dir*act.glide
+		elseif dash then velocity=act.dir*67
+		else velocity=velocity:Lerp(wish*speed,rate(dt,boil and 5.92 or 13)) end
+		if velocity.Magnitude<.05 then velocity=O end
+		local delta=velocity*dt
+		local prev=pos
+		if air then
+			airTime+=dt
+			flight=plane(flight,Y):Lerp(plane(velocity,Y),rate(dt,airTime<.16 and 2 or 6))+Y*(flight.Y-92*dt)
+			local across=plane(flight,Y)*dt
+			across=trimWall(across,1.3,1.1)
+			pos+=across
+			if flight.Y>0 and cast(pos+Y*1.1,Y*(flight.Y*dt+mix(5.5,1.8,stance))) then flight=plane(flight,Y) end
+			local floor=cast(pos+Y*.45,-Y*(max(0,-flight.Y*dt)+.52))
+			if floor and flight.Y<=0 and floor.Normal.Y>=.58 then
+				pos=floor.Position air=false velocity=plane(flight,Y)
+				if airTime>.24 then
+					impact(false) shards(pos,Y,9,tint) wave(pos,Y,3.8,tint,.28)
+				end
+				flight=O
+			else pos+=Y*(flight.Y*dt) end
+			if pos.Y<workspace.FallenPartsDestroyHeight+18 or airTime>5 then
+				pos=lastSafe velocity=O air=false flight=O noise=.5
+			end
+		else
+			local gap=crouch and 5.3 or 2.45
+			local blocked,upper
+			delta,blocked=trimWall(delta,crouch and .85 or 1.4,gap)
+			delta,upper=trimWall(delta,crouch and 1.95 or 5.25,gap)
+			if dash and (blocked or upper) then act.t=.32 velocity=O impact(true) end
+			local nextPoint=pos+delta
+			local down=cast(nextPoint+Y*1.31,-Y*3.2)
+			if down and down.Normal.Y>=.58 then pos=down.Position lastSafe=pos
+			elseif not down then pos=nextPoint drop(false)
+			else velocity=O end
+		end
+		if not air and hug then
+			local stride=mix(12.1,19.1,ease(velocity.Magnitude/size,8.5,16.3))
+			ph+=plane(pos-prev,Y).Magnitude*tau/(size*stride)
+		elseif not air and kind==5 then
+			local stride=mix(mix(6.26,9.12,ease(plane(velocity,Y).Magnitude,16,32)),mix(5.62,4.79,prone),stance)
+			ph+=plane(pos-prev,Y).Magnitude*tau/(max(.72,size)*stride)
+		elseif not air and kind==6 then
+			local stride=mix(6.42,10.48,ease(plane(velocity,Y).Magnitude,10,24))
+			ph+=plane(pos-prev,Y).Magnitude*tau/(max(.72,size)*(crouch and 5.34 or stride))
+		elseif not air then ph+=(pos-prev).Magnitude*(kind==4 and (crouch and .92 or .79) or (crouch and .985 or 1.055))/max(.72,size) end
+	end
+	local function usable()
+		return not (menuOpen or changing or Gui.MenuIsOpen or UIS:GetFocusedTextBox())
+	end
+	local press,combat,beginArrival,updateArrival
+	if hug then
+		local bruise,blood=RGB(68,6,14),RGB(141,11,25)
+		local duration={Lash=1.38,Bite=3.63,Pounce=2.39,Sunder=3.16,Clamp=3.12,Whirl=2.97,Cast=2.89,Chase=2.71,Ambush=3.34,Wake=4.98}
+		local function tone(src,v,h,kind) sound(src,v,h,kind or "body") end
+		local function surge(k)
+			hug.flux=max(hug.flux,k)
+			noise=max(noise,k*.77)
+			shake=max(shake,k*.86)
+		end
+		local function ground(q)
+			local f=cast(q+Y*size*.57,-Y*size*3.48)
+			return f and f.Position or q-Y*2.7
+		end
+		local function once(a,key,t)
+			if a[key] or a.t<t then return false end
+			a[key]=true return true
+		end
+		local function dropBlood(at,dir,n)
+			for i=1,n do
+				if #fx>221 then break end
+				local v=dir*rand(6,16)+V(rand(-5,5),rand(-6,9),rand(-5,5))
+				local piece=solid(map,"Ichor",V(.19,.16,rand(.3,.923)),CF(at),i%2==0 and bruise or blood,mat,"o")
+				local prev=at
+				effect(piece,1.53,function(q,t)
+					if piece.Transparency>=1 then return end
+					local p=at+v*t-Y*27*t*t
+					local h=cast(prev,p-prev)
+					if h then stain(h,rand(.29,1.23),t*11) piece.Transparency=1
+					else piece.CFrame=along(prev,p,Y) piece.Transparency=ease(q,.81,1) end
+					prev=p
+				end)
+			end
+		end
+		local function fibers(at,power)
+			local part=solid(map,"Loose pile",Vector3.one*.19,CF(at),RGB(8,28,47),mat)
+			part.Transparency=1 part.CastShadow=false
+			local fuzz=make("ParticleEmitter",part,{
+				Name="Tufts",Texture="rbxasset://textures/particles/smoke_main.dds",
+				LightInfluence=.41,LightEmission=.025,Rate=0,Drag=2.14,
+				Speed=NumberRange.new(3.47*size,9.21*size),Lifetime=NumberRange.new(.49,1.24),
+				Acceleration=V(0,-19,0),SpreadAngle=Vector2.new(116,116),
+				Color=ColorSequence.new(RGB(76,144,211),RGB(9,24,51)),
+				Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.27),NumberSequenceKeypoint.new(.57,.59),NumberSequenceKeypoint.new(1,1)}),
+				Size=NumberSequence.new(.325*size,.081*size),Rotation=NumberRange.new(-180,180),RotSpeed=NumberRange.new(-182,182)
+			})
+			fuzz:Emit(math.ceil(14*power))
+			effect(part,1.36,function() end)
+		end
+		local function puncture(at,dir,power)
+			spray(at,dir,power)
+			dropBlood(at,dir,8)
+			surge(.53*power)
+		end
+		local function hold(item,a)
+			local d=item.d
+			if not d or not targets[d.m] or d.hp<=0 or not d.part.Parent then return end
+			hit(d,150,"sky",a.dir)
+			d.bleed=V(0,.35,-.3) d.nextDrop=0
+			item.start=d.origin item.lock=true
+		end
+		local function finish(item,a,thrust,mode)
+			local d=item.d
+			if not item.lock then return end
+			item.lock=false
+			if not targets[d.m] then return end
+			d.mode=mode or "burst" d.origin=d.cf d.since=clock d.day=thrust d.force=a.dir
+			d.nextDrop=0
+		end
+
+		local function create(key)
+			local reach=({Chase=17.6,Pounce=9.6,Whirl=5.56})[key] or 5.94
+			local list=nearby(size*reach,key=="Whirl" and -1 or .05,facing,true)
+			local function score(d)
+				local delta=plane(d.part.Position-pos,Y)
+				return delta.Magnitude/size+(1-unit(delta,facing):Dot(facing))*2.35
+			end
+			table.sort(list,function(a,b) return score(a)<score(b) end)
+			local group=key=="Whirl" or key=="Pounce" or key=="Chase"
+			local items={}
+			local first=list[1]
+			local dir=first and key~="Whirl" and unit(plane(first.part.Position-pos,Y),facing) or facing
+			local dist=first and plane(first.part.Position-pos,Y).Magnitude/size or reach*.91
+			for i=1,(group and clamp(#list,1,7) or 1) do
+				local d=list[i]
+				local pt=d and d.part.Position or pos+(dir*3.48+Y*.88)*size
+				items[i]={d=d,at=pt,base=ground(pt)}
+			end
+			local order=1
+			if key=="Lash" then
+				combo=clock-lastHit<2.34 and combo%3+1 or 1 lastHit=clock order=combo
+			end
+			local length=duration[key]+(order==3 and .47 or 0)
+			act={id=key,t=0,len=length,dir=dir,order=order,side=order==2 and 1 or -1,items=items,
+				hands={},watch=first and items[1].at or nil,dist=dist}
+			tone(key=="Ambush" and fallFX or riseFX,.24,key=="Lash" and .76 or .38,"voice")
+		end
+		beginArrival=function()
+			autoIntro=false
+			if act then return end
+			crouch=false
+			act={id="Wake",t=0,len=duration.Wake,dir=facing,clip="intro",q=0,weight=1}
+			tone(fallFX,.22,.46,"voice")
+		end
+		press=function(key)
+			if current~=session or not usable() then return end
+			if key=="Help" then guideUntil=clock<guideUntil and 0 or clock+7 return end
+			if key=="Inspect" then orbit=not orbit hug.low=false return end
+			if key=="Rest" then hug.low=not hug.low orbit=false return end
+			if key=="Run" then running=not running return end
+			if act then
+				if key=="Dummy" and act.id=="Wake" then practice(false,facing) end
+				return
+			end
+			if key=="Jump" then if not air then drop(true) end return end
+			if key=="Crawl" then crouch=not crouch return end
+			if key=="Dummy" then practice(false,facing) return end
+			if key=="Appear" then beginArrival() return end
+			if duration[key] and not air then create(key) end
+		end
+		combat=function(dt)
+			local a=act
+			if not a then return end
+			a.t+=dt
+			local u,id=a.t,a.id
+			local s,dir=size,a.dir
+			local right=dir:Cross(Y)
+			
+			if id=="Wake" then
+				a.q=clamp(u/4.75,0,1) a.weight=1-ease(u,4.52,4.98)
+				if once(a,"step",.34) then impact(false) wave(pos,Y,1.48*s,bruise,.49) end
+				if once(a,"laugh",1.14) then
+					fibers(hug.left or pos,.95) fibers(hug.right or pos,.95)
+					tone(riseFX,.39,.244,"voice") surge(.67) end
+				if once(a,"exhale",2.57) then tone(fallFX,.28,.39,"voice") end
+				if u>=a.len then act=nil end
+				return
+			end
+			local v=a.items[1]
+			for _,it in a.items do
+				if not it.lock and not it.start and it.d and it.d.part.Parent then it.at=it.d.part.Position end
+			end
+			local function hand(side,target,w,bite)
+				a.hands[side]={goal=target,w=w,bite=bite}
+			end
+			local function both(center,gap,w,bite)
+				for _,side in {-1,1} do hand(side,center+X*(gap*side),w,bite) end
+			end
+			local function track(side,w)
+				a.hands[side]={world=v.at+right*s*side*.154,w=w}
+			end
+			local function crunch(at,power)
+				impact(true) surge(power)
+				fibers(at+Y*.5,1.25)
+				wave(at,Y,s*3.16,bruise,.51)
+				shards(at,Y,11,RGB(56,45,43))
+			end
+			local function kill(it,vel,strength,mode)
+				if not it.lock then return end
+				puncture(it.d.cf.Position,unit(vel+Y*6,Y),strength)
+				finish(it,a,vel,mode)
+			end
+			local function grasp(when,range)
+				if once(a,"taken",when) and (v.at-pos).Magnitude<s*range and not cast(pos+Y*2.7,v.at-pos-Y*2.7) then
+					hold(v,a)
+					if v.lock then
+						puncture(v.at,Y,.58)
+						impact(false)
+					end
+				end
+			end
+			a.weight=pulse(u,0,.32,a.len-.45,a.len)
+			a.q=clamp(u/a.len,0,1)
+			if id=="Lash" then
+				local strong=a.order==3
+				local side=a.side
+				local t=u/a.len
+				local swing=pulse(t,.11,.41,.49,.79)
+				local follow=ease(t,.405,.67)
+				a.clip=strong and "jumpscare" or "attack"
+				a.bend=swing*(strong and 1.16 or .93)
+				a.turn=side*(.4*pulse(t,0,.19,.22,.38)-.72*pulse(t,.283,.516,.58,.915))
+				a.dip=swing*(strong and 1.55 or 1.23)
+				a.lean=swing*.72
+				a.tilt=side*.33*swing
+				local w=pulse(t,.09,.38,.619,.824)
+				local p=v.at+right*side*s*mix(2.4,-2.36,ease(t,.225,.61))+Y*s*mix(2.6,.02,ease(t,.22,.416))
+				if strong then
+					both(V(0,7.63,-3.3),.86,w)
+					for _,j in {-1,1} do a.hands[j].world=v.at+right*j*s*.34+Y*s*5.7*(1-ease(t,.185,.446)) end
+				else
+					a.hands[side]={world=p+Y*follow*s*.68,w=w}
+				end
+				if once(a,"cloth",.214*a.len) then tone(fallFX,.27,1.56) end
+				grasp(a.len*.426,6.32)
+				if once(a,"hit",.432*a.len) then
+					if strong then crunch(v.base,1.06) end
+					kill(v,(dir*2.5-right*side*1.98)*s,strong and 1.37 or .91,strong and "burst" or "fall")
+				end
+			elseif id=="Pounce" then
+				local flightQ=clamp((u-.39)/.89,0,1)
+				a.clip="jump" a.q=.22*ease(u,0,.39)+.61*flightQ+.17*ease(u,1.29,1.91)
+				a.glide=math.max(0,a.dist-.84)*s*(6*flightQ*(1-flightQ))/.89
+				local roof=cast(pos+Y*.25,Y*s*13.9)
+				local headroom=roof and max(0,roof.Distance/s-10.45) or 3.39
+				a.lift=min(3.39,headroom)*4*flightQ*(1-flightQ)
+				a.dip=.74*pulse(u,.01,.287,.33,.567)+1.4*pulse(u,1.05,1.302,1.55,2.25)
+				a.bend=.59*pulse(u,0,.28,.29,.58)+1.21*pulse(u,1,1.269,1.453,2.28)
+				both(V(0,mix(7.7,1.71,ease(u,.86,1.278)),-2.63),1.52,pulse(u,.43,.81,1.61,2.21))
+				if once(a,"air",.41) then tone(fallFX,.37,.764,"voice") end
+				if once(a,"land",1.279) then
+					crunch(pos,1.57)
+					for _,it in a.items do
+						local delta=it.at-pos
+						if delta.Magnitude<3.86*s then hold(it,a) kill(it,unit(plane(delta,Y),dir)*s*2.81,1.16) end
+					end
+				end
+			elseif id=="Whirl" then
+				a.clip="attack" a.q=(u*.94)%1
+				local sp=ease(u,.48,2.37)
+				a.spin=.65*pulse(u,0,.44,.47,.86)-tau*2*sp
+				a.dip=1.52*a.weight a.bend=.69*a.weight
+				a.tilt=.28*sin(sp*tau)*a.weight
+				both(V(0,2.53+sin(sp*tau*2)*.89,-1.62),4.74,pulse(u,.19,.62,2.28,2.73))
+				for i,it in a.items do
+					local delta=it.at-pos
+					local angle=math.atan2(delta:Dot(right),delta:Dot(dir))
+					if not it.start and sp*tau*2>=(angle+pi/2)%pi+.1 and delta.Magnitude<5.96*s then
+						hold(it,a) kill(it,unit(plane(delta,Y),dir)*s*4.97,1.03)
+					end
+				end
+				for i=1,3 do if once(a,"swish"..i,.61+i*.38) then tone(fallFX,.27,.68+.2*i) end end
+			else
+				local ambush=id=="Ambush"
+				local chase=id=="Chase"
+				local castOut=id=="Cast"
+				local tear=id=="Sunder"
+				local bite=id=="Bite" or ambush
+				local delay=chase and .907 or ambush and .63 or 0
+				local t=u-delay
+				local holdT=chase and .42 or .68
+				local lift=ease(t,holdT,holdT+.746)
+				local lock=pulse(t,.11,holdT,holdT+.01,holdT+.746)
+				local w=pulse(t,.12,holdT-.036,a.len-delay-.62,a.len-delay-.18)
+				a.clip=bite and "jumpscare" or "attack"
+				a.q=clamp(.24*ease(t,.045,holdT)+.34*lift+.42*ease(t,1.56,2.96),0,1)
+				a.bend=lock*1.17
+				a.dip=lock*1.45
+				a.lean=lock*.634
+				a.tilt=.278*sin(u*4)*a.weight
+				a.gape=0
+				if ambush then
+					local coil=pulse(u,0,.378,.66,1.092)
+					a.bend+=coil*.892 a.dip+=coil*1.62 a.tilt+=coil*.74
+					if once(a,"snarl",.801) then tone(riseFX,.48,.316,"voice") surge(.89) end
+				elseif chase then
+					local drive=clamp((u-.078)/.825,0,1)
+					a.glide=max(0,a.dist-2.7)*s*(6*drive*(1-drive))/.825
+					
+					if once(a,"roar",.206) then tone(fallFX,.33,.31,"voice") end
+				end
+				local first=castOut and 1 or -1
+				local at=v.at
+				if t<holdT then
+					track(first,w)
+					if not castOut then track(-first,w) end
+				end
+				grasp(holdT+delay,chase and 5.2 or 6.32)
+				local function palm(side,point,nearMouth)
+					hand(side,point,w,nearMouth)
+					local h=a.hands[side]
+					h.world=(at+right*s*side*.154):Lerp(frame(pos,dir,Y)*(point*s),lift)
+					if lift>=1 then h.world=nil end
+				end
+				if t>=holdT then
+					if bite then
+						local eat=ambush and 1.66 or 2.26
+						local snap=pulse(t,eat-.27,eat-.028,eat+.02,eat+.29)
+						local pull=ease(t,holdT+.22,eat-.045)
+						a.gape=.352*pulse(t,1.05,1.4,eat-.156,eat-.01)
+						a.nod=.186*pulse(t,.93,1.42,eat-.29,eat)-.343*snap
+						a.tilt+=sin(28*t)*.22*pulse(t,eat-.03,eat+.123,eat+.29,eat+.51)
+						for _,j in {-1,1} do palm(j,V(j*.49,6.71,-2.945),pull) end
+						if once(a,"bite",eat+delay) then
+							if v.lock then
+								fibers(hug.mouth or v.at,.7)
+								puncture(hug.mouth or v.at,-dir+Y*.53,1.584)
+								finish(v,a,O,ambush and "burst" or "swallowed")
+							end
+							tone(landFX,.52,.33) tone(riseFX,.29,.26,"voice") surge(1.34)
+						end
+					elseif tear then
+						local apart=ease(t,1.71,2.084)
+						a.turn=.14*sin(16*t)*pulse(t,1.19,1.51,1.87,2.36)
+						a.nod=.29*pulse(t,1.83,2.06,2.2,2.61)
+						for _,j in {-1,1} do palm(j,V(j*(.44+3.86*apart),5.86+j*(.34+1.24*apart),-3.54+apart*2.7)) end
+						if once(a,"tear",1.872) and v.lock then
+							v.d.split=-(right+Y*.32)*s*3.18
+							fibers(v.d.cf.Position,1.51)
+							kill(v,dir*s*.782,1.62)
+							impact(true)
+						end
+					elseif castOut then
+						local throw=ease(t,1.611,2.086)
+						a.turn=-.81*pulse(t,.742,1.48,1.6,2.003)+.91*pulse(t,1.652,2.11,2.18,2.75)
+						a.bend+=.76*pulse(t,1.72,2.075,2.161,2.794)
+						palm(1,V(2.932-3.34*throw,8.58+1.46*sin(pi*throw)-4.5*throw,1.1-5.786*throw))
+						hand(-1,V(-3,4.756,1.247),w)
+						if once(a,"thrown",1.976) then
+							kill(v,dir*s*8.15+Y*s*2.53,1.09)
+							tone(fallFX,.39,1.17)
+						end
+					elseif chase then
+						local down=ease(t,.924,1.267)
+						a.bend+=1.252*pulse(t,.951,1.3,1.38,1.77)
+						a.dip+=1.49*pulse(t,.94,1.26,1.36,1.78)
+						for _,j in {-1,1} do palm(j,V(j*.58,6.869-down*5.49,-3.176)) end
+						if once(a,"smash",delay+1.263) then
+							crunch(pos+dir*s*3.126,1.28) kill(v,Y*.39,1.242)
+							for i,it in a.items do
+								if i>1 and (it.at-pos-dir*s*3.126).Magnitude<2.77*s then
+									hold(it,a) kill(it,dir*s*3,.8,"fall")
+								end
+							end
+						end
+					else
+						local clampT=pulse(t,1.35,1.71,2.11,2.457)
+						a.bend+=.627*clampT a.nod=-.29*clampT
+						local gap=mix(.713,.036,clampT)
+						for _,j in {-1,1} do palm(j,V(j*gap,5.45-.75*clampT,-2.711+.337*clampT)) end
+						if once(a,"crack",1.708) and v.lock then puncture(v.d.cf.Position,Y,.73) impact(false) end
+						if once(a,"crush",2.086) then kill(v,dir*1.6,1.32) surge(1.03) end
+					end
+				end
+			end
+			if u>=a.len then
+				for _,it in a.items do finish(it,a,O,"fall") end
+				act=nil
+			end
+		end
+		hug.contact=function()
+			if not act or not act.items then return end
+			local it=act.items[1]
+			if not it.lock then return end
+			local left,right=hug.left,hug.right
+			local grab=act.id=="Cast" and right or (right+left)*.5
+			local twist=act.id=="Sunder" and 1.36 or act.id=="Cast" and -1.02 or .19*sin(act.t*13)
+			local f=ease(clock-it.d.since,0,.128)
+			local roll=CFrame.fromAxisAngle(act.dir,-twist)
+			it.d.cf=it.start:Lerp(CF(grab)*roll*it.start.Rotation,f)
+			act.watch=it.d.cf.Position
+		end
+		local lastStep=0
+		hug.grade=function(dt)
+			local step=math.floor(ph/pi)
+			if not air and not act and pace>.25 and step~=lastStep then
+				tone(landFX,.261,.58+rand(-.078,.07))
+				tone(fallFX,.085,1.67)
+				shake=max(shake,.163)
+			end
+			lastStep=step
+			hug.flux*=math.exp(-dt*3.65)
+			local f=min(1,hug.flux)
+			overlay.Saturation=-.08-.28*f
+			overlay.Contrast=.064+.196*f
+			overlay.TintColor=RGB(255,251-59*f,246-55*f)
+		end
+	elseif boil then
+		local bruise=RGB(64,7,14)
+		local blood=RGB(142,16,19)
+		local charred=RGB(18,9,13)
+		local fogNode=solid(map,"Scald",V(size*.82,.046,size*.82),CF(pos),charred,mat)
+		fogNode.Transparency=1 fogNode.CastShadow=false
+		local K=NumberSequenceKeypoint.new
+		local drift=make("ParticleEmitter",fogNode,{
+			Name="Ash",Texture="rbxasset://textures/particles/smoke_main.dds",
+			Rate=9,Speed=NumberRange.new(size*.46,size*1.41),Lifetime=NumberRange.new(.85,1.54),
+			SpreadAngle=Vector2.new(83,83),Rotation=NumberRange.new(-176,176),RotSpeed=NumberRange.new(-43,43),
+			LightEmission=0,LightInfluence=0,Color=ColorSequence.new(RGB(32,13,16),RGB(19,17,23)),
+			Size=NumberSequence.new({K(0,size*.41),K(.41,size*1.72),K(1,size*2.83)}),
+			Transparency=NumberSequence.new({K(0,.84),K(.25,.68),K(1,1)})
+		})
+		local duration={Thorn=1.53,Feast=4.21,Pale=3.09,Rip=3.58,Signal=4.62,Knell=3.813,Wake=3.29}
+		local function tone(src,v,h,kind) sound(src,v,h,kind or "body") end
+		local function surge(k)
+			boil.flux=max(boil.flux,k)
+			noise=max(noise,k*.77)
+			shake=max(shake,k*.86)
+		end
+		local function ground(q)
+			local f=cast(q+Y*size*.57,-Y*size*3.48)
+			return f and f.Position or q-Y*2.7
+		end
+		local function once(a,key,t)
+			if a[key] or a.t<t then return false end
+			a[key]=true return true
+		end
+		local function dropBlood(at,dir,n)
+			for i=1,n do
+				if #fx>221 then break end
+				local v=dir*rand(6,16)+V(rand(-5,5),rand(-6,9),rand(-5,5))
+				local piece=solid(map,"Ichor",V(.19,.16,rand(.3,.923)),CF(at),i%2==0 and bruise or blood,mat,"o")
+				local prev=at
+				effect(piece,1.53,function(q,t)
+					if piece.Transparency>=1 then return end
+					local p=at+v*t-Y*27*t*t
+					local h=cast(prev,p-prev)
+					if h then stain(h,rand(.29,1.23),t*11) piece.Transparency=1
+					else piece.CFrame=along(prev,p,Y) piece.Transparency=ease(q,.81,1) end
+					prev=p
+				end)
+			end
+		end
+		local function puncture(at,dir,power)
+			spray(at,dir,power)
+			dropBlood(at,dir,8)
+			surge(.53*power)
+		end
+		local function hold(item,a)
+			local d=item.d
+			if not d or not targets[d.m] or d.hp<=0 or not d.part.Parent then return end
+			hit(d,150,"sky",a.dir)
+			d.bleed=V(0,.35,-.3) d.nextDrop=0
+			item.start=d.origin item.lock=true
+		end
+		local function finish(item,a,thrust,mode)
+			local d=item.d
+			if not item.lock then return end
+			item.lock=false
+			if not targets[d.m] then return end
+			d.mode=mode or "burst" d.origin=d.cf d.since=clock d.day=thrust d.force=a.dir
+			d.nextDrop=0
+		end
+		local whips={}
+		local function cord(slot,from,to,k,bow,thick)
+			if k<.002 then return end
+			local set=whips[slot]
+			if not set then set={} whips[slot]=set end
+			set.live=true
+			local prev=from
+			for i=1,10 do
+				local f=i*.1
+				local q=f*k
+				local at=from:Lerp(to,q)+bow*sin(q*pi)+Y*(sin(q*6.28-clock*4)*size*.127*sin(pi*q))
+				local cf,len=along(prev,at,Y)
+				local w=thick*size*(1.096-.79*f)
+				local sz=V(w,w,len+w*.46)
+				local p=set[i]
+				if not p then
+					p=solid(map,"Sinew",sz,cf,i==10 and blood or i%3==0 and bruise or charred,mat,"o")
+					p.CastShadow=false set[i]=p
+				end
+				p.Size=sz p.CFrame=cf p.Transparency=0
+				prev=at
+			end
+			local last=unit(to-from-bow*pi,-Y)
+			local p=set[11]
+			if not p then
+				p=solid(map,"Stylet",V(size*.083,size*.091,size*1.08),CF(prev),blood,mat,"o")
+				set[11]=p
+			end
+			p.CFrame=along(prev-last*.12*size,prev+last*size*.878,Y)
+			p.Transparency=0
+		end
+		boil.draw=function()
+			for _,set in whips do set.live=false end
+			if act and act.links then
+				for i,v in act.links do
+					local base=v.base or boil.sockets[i]
+					if base then cord(i,base,v.point,v.f,v.bow,v.width) end
+				end
+			end
+			for _,set in whips do
+				if not set.live then for j=1,11 do set[j].Transparency=1 end end
+			end
+		end
+		local function link(a,i,point,f,bow,width,base)
+			a.links[i]={point=point,f=f,bow=bow,width=width,base=base}
+		end
+		local function spike(at,tip,life,thick)
+			local dir=tip-at
+			local p=solid(map,"Splinter",Vector3.one,CF(at),charred,mat,"o")
+			local point=solid(map,"Needle",Vector3.one,CF(at),blood,mat,"o")
+			effect(point,life,function() end)
+			effect(p,life,function(q)
+				local k=pulse(q,0,.235,.63,1)
+				local b=at+dir*k
+				p.CFrame=along(at-dir*.19,b,Y)
+				p.Size=V(thick,thick,(dir.Magnitude*(k+.19))+.02)
+				point.CFrame=along(b-dir*.201*k,b+dir*.113*k,Y)
+				point.Size=V(thick*.49,thick*.49,.04+dir.Magnitude*.36*k)
+				p.Transparency=1-min(k*6,1) point.Transparency=p.Transparency
+			end)
+		end
+		local function bloom(at,n,span,height,life)
+			for i=1,n do
+				local dir=V(cos(tau*i/n),0,sin(tau*i/n))
+				local base=at+dir*rand(.12,.95)*span
+				spike(base,base+dir*span*.48+Y*height*rand(.39,1.16),life*rand(.91,1.11),rand(.056,.136)*size)
+			end
+		end
+		local function create(key)
+			local list=nearby(size*(key=="Signal" and 10.77 or key=="Knell" and 6.05 or 7.7),key=="Signal" and -1 or -.164,facing,true)
+			local function score(d)
+				local delta=d.part.Position-pos
+				return delta.Magnitude/size+(1-unit(plane(delta,Y),facing):Dot(facing))*2.715
+			end
+			table.sort(list,function(a,b) return score(a)<score(b) end)
+			local group=key=="Signal" or key=="Pale" or key=="Knell"
+			local first=list[1]
+			local dir=first and unit(plane(first.part.Position-pos,Y),facing) or facing
+			local side=dir:Cross(Y)
+			local items={}
+			local x=key=="Pale" and 5 or key=="Signal" and 6 or 1
+			local count=group and (#list>0 and min(#list,6) or x) or 1
+			for i=1,count do
+				local d=list[i]
+				local pt=d and d.part.Position or pos+(dir*(3.74+.53*sin(i))+side*(i==1 and 0 or cos(i*2.4)*2.71)+Y*.54)*size
+				items[i]={d=d,at=pt,base=ground(pt)}
+			end
+			if key=="Thorn" then
+				combo=clock-lastHit<2.61 and combo%3+1 or 1 lastHit=clock
+			end
+			local k=key=="Thorn" and combo or 1
+			act={id=key,t=0,len=duration[key]+(k==3 and .42 or 0),dir=dir,side=k==2 and 1 or -1,
+				order=k,items=items,dest=items[1].base,watch=items[1].at,links={}}
+			tone(key=="Signal" and fallFX or riseFX,.28,key=="Thorn" and .635 or .264,"voice")
+		end
+		beginArrival=function()
+			autoIntro=false
+			if act then return end
+			crouch=false
+			act={id="Wake",t=0,len=duration.Wake,dir=facing,links={}}
+			surge(.65)
+			tone(fallFX,.36,.359,"voice")
+			tone("impact_water.mp3",.39,.283)
+			drift:Emit(24)
+			bloom(pos,14,1.08*size,2.38*size,2.53)
+		end
+		press=function(key)
+			if current~=session or not usable() then return end
+			if key=="Help" then guideUntil=clock<guideUntil and 0 or clock+7 return end
+			if key=="Inspect" then orbit=not orbit boil.low=false return end
+			if key=="Rest" then boil.low=not boil.low orbit=false return end
+			if key=="Run" then running=not running return end
+			if act then
+				if key=="Dummy" and act.id=="Wake" then practice(false,facing) end
+				return
+			end
+			if key=="Crawl" then crouch=not crouch return end
+			if key=="Dummy" then practice(false,facing) return end
+			if key=="Appear" then beginArrival() return end
+			if duration[key] and not air then create(key) end
+		end
+		combat=function(dt)
+			local a=act
+			if not a then return end
+			a.t+=dt
+			local u,id=a.t,a.id
+			local s,dir=size,a.dir
+			local right=dir:Cross(Y)
+			local mouth=boil.mouth or pos+Y*s*9
+			local v=a.items and a.items[1]
+			local function prey(item)
+				local d=item.d
+				if item.lock then return d.cf.Position end
+				if d and not item.start and d.part.Parent then item.at=d.part.Position end
+				return item.at
+			end
+			local function place(item,pt,rot)
+				if item.lock then
+					item.d.cf=CF(pt)*rot*item.start.Rotation
+					if item==v then a.watch=pt end
+				end
+			end
+			a.weight=pulse(u,0,.43,a.len-.58,a.len)
+			if id=="Wake" then
+				a.arch=pulse(u,1.49,2.14,2.32,3.126)
+				a.open=pulse(u,1.281,2.095,2.46,3.13)
+				if once(a,"wake",.61) then tone(landFX,.52,.294) wave(pos,Y,2.4*s,bruise,.97) end
+				if once(a,"breath",1.923) then surge(.78) tone(riseFX,.374,.193,"voice") end
+			elseif id=="Thorn" then
+				local triple=a.order==3
+				local x=triple and .663 or .49
+				local f=pulse(u,.193,x,x+.36,a.len-.064)
+				local stab=ease(u,x-.163,x+.045)
+				local back=ease(u,x+.24,a.len)
+				a.wind=.484*pulse(u,0,x-.226,x-.167,x+.051)-.35*pulse(u,x-.15,x+.04,x+.23,a.len)
+				a.open=pulse(u,.21,x+.02,x+.236,a.len-.14)*.674
+				if once(a,"pierce",x) then
+					hold(v,a) impact(triple)
+					if v.lock then puncture(v.at,dir,1.04) end
+				end
+				if v.lock then
+					local p=v.start.Position+dir*(.53*s*ease(u,x,x+.15))+Y*(s*(triple and 2.26 or .97)*ease(u,x,x+.354))
+					place(v,p,A(.49*stab,0,.49*a.side*stab))
+					if once(a,"rip",x+.371) then
+						if triple then puncture(p,Y,1.31) end
+						finish(v,a,dir*s*.8,triple and "burst" or "fall")
+					end
+				end
+				local pt=prey(v)
+				if v.start and not v.lock then pt=a.watch+right*a.side*s*back*1.97 end
+				local bow=right*a.side*s*(1.88-1.42*stab+back)+Y*s*.417
+				link(a,a.side==1 and 2 or 1,pt,f,bow,.153)
+				if triple then link(a,2,pt-Y*.43,f,-bow,.158) end
+			elseif id=="Feast" then
+				local f=pulse(u,.28,.815,2.59,3.56)
+				local lift=ease(u,.98,2.26)
+				local gulp=ease(u,2.26,2.657)
+				a.wind=-.56*pulse(u,0,.84,1.441,2.59)+.38*pulse(u,2.42,2.78,2.89,3.98)
+				a.open=pulse(u,1.138,2.139,2.551,2.71)+.31*pulse(u,2.724,2.84,2.945,3.38)
+				a.arch=pulse(u,2.17,2.75,2.97,4.14)
+				if once(a,"grab",.814) then hold(v,a) impact(false) if v.lock then puncture(v.at,Y,.67) end end
+				if v.lock then
+					local pt=v.start.Position:Lerp(mouth+dir*s*(.724-.68*gulp),lift)
+						+dir*s*1.025*sin(pi*lift)+right*s*.34*sin(lift*pi*2)
+					place(v,pt,A(lift*1.475,.24*sin(9*u)*lift,.48*lift))
+				end
+				for i=1,2 do
+					link(a,i,(v.start and a.watch or prey(v))+right*(i==1 and -.66 or .66),f,right*(i==1 and -1 or 1)*s*(1.37-.82*lift)+Y*s*(.86-lift*2),.142)
+				end
+				if once(a,"bite",2.604) then
+					impact(true) surge(1.09)
+					if v.lock then
+						puncture(mouth,-Y,1.49)
+						finish(v,a,dir*2.92,"swallowed")
+					end
+				end
+				if once(a,"swallow",2.912) then tone("impact_water.mp3",.46,.375,"voice") dropBlood(mouth,-Y,16) end
+			elseif id=="Pale" then
+				a.wind=.72*pulse(u,0,.586,.67,1.16)-.48*pulse(u,.68,1.08,1.76,3.02)
+				a.open=pulse(u,.53,.914,1.63,2.64)
+				if once(a,"shock",.625) then wave(pos,Y,5.64*s,blood,.795) impact(true) end
+				for i,item in a.items do
+					local b=.635+.102*(i-1)
+					if once(a,"spire"..i,b) then
+						local pt=prey(item)
+						item.base=ground(pt)
+						spike(item.base,item.base+Y*3.08*s,1.782,.248*s)
+						bloom(item.base,4,s*.618,s*1.28,1.341)
+					end
+					if once(a,"pierce"..i,b+.109) then
+						hold(item,a)
+						if item.lock then puncture(item.at,Y,.861) else shards(item.base,Y,4,bruise) end
+					end
+					if item.lock then
+						local k=ease(u,b+.093,b+.429)
+						local pt=item.start.Position:Lerp(item.base+Y*(2.34*s+.22*sin(u*13+i)),k)
+						place(item,pt,A(-k*.62,.32*k,.4*sin(i)*k))
+						if u>b+1.079 then puncture(pt,Y,.823) finish(item,a,right*(i%2==1 and 4 or -4)) end
+					end
+				end
+			elseif id=="Rip" then
+				a.wind=.446*pulse(u,.52,1.82,2.05,2.253)-.389*pulse(u,2.04,2.331,2.47,3.56)
+				a.open=pulse(u,.92,1.95,2.28,3.38)
+				local lift=ease(u,.81,1.829)
+				local yank=ease(u,1.98,2.361)
+				if once(a,"grab",.76) then hold(v,a) impact(false) if v.lock then puncture(v.at,dir,.704) end end
+				if v.lock then
+					local pt=v.start.Position+Y*(s*3.33*lift)-dir*(s*.87*lift)
+					place(v,pt,A(.26*lift,0,1.547*lift))
+					if once(a,"sever",2.162) then
+						impact(true) puncture(pt,right,1.134) puncture(pt,-right,1.105)
+						v.d.split=right*s*2.172
+						finish(v,a,dir*2.56)
+					end
+				end
+				for i=1,4 do
+					local side=i%2==1 and -1 or 1
+					local pt=(v.start and a.watch or prey(v))+right*side*(1.13+s*yank*2.241)+Y*(i<3 and .468 or -.468)
+					link(a,i,pt,pulse(u,.163+.04*i,.729+.033*i,2.337,3.36),right*side*s*(1.47+.96*lift)+Y*(i<3 and s*.776 or -s*.963),.135)
+				end
+			elseif id=="Signal" then
+				a.arch=pulse(u,.18,1.472,2.98,4.43)
+				a.open=pulse(u,.614,1.854,2.984,3.246)
+				a.wind=.42*a.arch-.861*pulse(u,2.744,3.145,3.281,4.59)
+				noise=max(noise,.461*a.open)
+				if once(a,"call",.93) then
+					wave(pos,Y,10.96*s,bruise,1.674)
+					tone(fallFX,.27,.198,"voice")
+				end
+				for i,item in a.items do
+					local b=.806+i*.109
+					if once(a,"focus"..i,b) then hold(item,a) end
+					local k=ease(u,b,2.734)
+					local pt=(item.start and item.start.Position or item.at)+Y*s*(2.39+.575*sin(i*2.22))*k+right*.34*sin(u*7+i)*k
+					place(item,pt,A(k*.25,0,.194*sin(9*u+i)*k))
+					link(a,i,pt,pulse(u,b-.507,b,2.984,3.45),right*sin(i*1.7)*s*.473+Y*s*.84,.046,mouth)
+					if once(a,"rupture"..i,2.969+.063*i) then
+						if item.lock then puncture(pt,Y,.945) finish(item,a,dir*3.17) end
+						bloom(pt,6,.086*s,1.461*s,.86)
+					end
+				end
+				if once(a,"pulse",3.016) then impact(true) surge(1.08) end
+			elseif id=="Knell" then
+				a.wind=1.14*pulse(u,0,.783,.862,1.274)
+				a.arch=pulse(u,0,.653,.796,1.512)
+				a.crush=pulse(u,.832,1.452,1.979,3.61)
+				a.open=pulse(u,.639,1.27,1.51,1.81)
+				if once(a,"crash",1.436) then
+					impact(true) surge(1.4) shake=2.36
+					local pt=a.dest
+					drift:Emit(14)
+					wave(pt,Y,4.6*s,blood,.934)
+					bloom(pt,16,2.34*s,2.83*s,1.535)
+					for i,item in a.items do
+						if item.d and (prey(item)-pt).Magnitude<3.51*s then
+							hold(item,a)
+							if item.lock then
+								puncture(item.at,Y,1.264)
+								finish(item,a,unit(plane(item.at-pt,Y),dir)*s*1.591)
+							end
+						end
+					end
+				end
+			end
+			if u>=a.len then
+				if a.items then for _,item in a.items do finish(item,a,O,"fall") end end
+				act=nil
+			end
+		end
+		local nextHiss=0
+		boil.grade=function(dt)
+			fogNode.CFrame=CF(pos+Y*.048)
+			drift.Rate=air and 0 or 7+12*pace+21*boil.flux
+			boil.flux*=math.exp(-dt*3.8)
+			local q=min(boil.flux,1)
+			overlay.Saturation=-.249-.236*q
+			overlay.Contrast=.102+.205*q
+			overlay.TintColor=RGB(251,241-55*q,227-51*q)
+			if pace>.49 and clock>=nextHiss then
+				nextHiss=clock+1.316
+				tone(fallFX,.087,.463)
+			end
+		end
+	end
+	local drive,parts,locks=makeRig(kind,model,workspace,{
+		tree=tree,hug=hug,boil=boil,day=day,map=map,fx=fx,feet=feet,cast=cast,footfall=footfall,effect=effect,stain=stain,rand=rand
+	})
+	local faceTarget=Y*8
+	local function pose(dt)
+		faceTarget=drive({size=size,basis=basis,velocity=velocity,pace=pace,stance=stance,prone=prone,
+			rest=rest,clock=clock,ph=ph,voxEnd=voxEnd,wetEnd=wetEnd,act=act,
+			tvIn=tvIn,crouch=crouch,air=air},dt)
+	end
+	local secondary=bind(ctx,"TapOrDrag","MouseRightButton")
+	local motion=bind(ctx,"Drag","MouseDelta",Enum.InputActionType.Direction2D)
+	local wheel=bind(ctx,"Zoom","MouseWheel",Enum.InputActionType.Direction1D)
+	local pointer=bind(ctx,"Cursor","MousePosition",Enum.InputActionType.ViewportPosition)
+	local tap
+	local pitch=clamp(math.asin(clamp(cam.CFrame.LookVector.Y,-1,1)),-1.3,1.3)
+	local zoomGoal,zoom,clearance=34,34,34
+	local ctr
+	local function startCamera()
+		cam.CameraType=Enum.CameraType.Scriptable
+		zoomGoal=math.clamp(13.6*size,9,52)
+		if (boil or hug or tree) then
+			heading=CFrame.fromAxisAngle(Y,tree and 2.933 or 2.668)*facing
+			pitch=tree and -.032 or -.167 zoomGoal=(tree and 11.46 or 12.911)*size
+		elseif day then
+			heading=CFrame.fromAxisAngle(Y,1.25)*facing
+			pitch=.228 zoomGoal=12.367*size
+		end
+		zoom=zoomGoal clearance=zoom
+		ctr=pos+up*cfg.focus*size+(day and facing*size*2.08 or O)
+		UIS.MouseBehavior=Enum.MouseBehavior.Default
+		UIS.MouseIconEnabled=true
+	end
+	local function pointerUp()
+		UIS.MouseBehavior=Enum.MouseBehavior.Default
+		local item=tap
+		tap=nil
+		if item and not item.block and os.clock()-item.start<.29 and item.travel<5 then
+			if tree then press("Maw") elseif hug then press("Bite") elseif boil then press("Feast") elseif day then press("Harvest") elseif kind==2 or kind==5 then press("Lance") elseif kind==3 then press("Grab") elseif kind==6 then press("Hook") end
+		end
+	end
+	on(secondary.Pressed,function()
+		if usable() then
+			tap={start=os.clock(),travel=0,block=tvIn~=nil,point=pointer:GetState()}
+		end
+	end)
+	on(secondary.Released,pointerUp)
+	on(UIS.WindowFocusReleased,function() tap=nil UIS.MouseBehavior=Enum.MouseBehavior.Default end)
+	local function readView(play)
+		if not play then tap=nil end
+		if tap then
+			local pt=pointer:GetState()
+			local delta=pt-tap.point
+			tap.point=pt
+			if tap.relative then
+				delta=motion:GetState()
+				UIS.MouseBehavior=Enum.MouseBehavior.LockCurrentPosition
+			elseif tap.travel>5 and (pt.X<4 or pt.Y<4 or pt.X>cam.ViewportSize.X-4 or pt.Y>cam.ViewportSize.Y-4) then
+				tap.relative=true
+			end
+			if delta.Magnitude>0 and delta.Magnitude<max(cam.ViewportSize.X*.42,290) then
+				tap.travel+=delta.Magnitude
+				if tap.travel>=5 then
+					heading=tangent(CFrame.fromAxisAngle(Y,-delta.X*.0052)*heading,Y)
+					pitch=clamp(pitch-delta.Y*.0043,-1.39,1.32)
+				end
+			end
+		else
+			UIS.MouseBehavior=Enum.MouseBehavior.Default
+		end
+		UIS.MouseIconEnabled=not tap or tap.travel<5
+		if play then
+			local scroll=wheel:GetState()
+			if scroll~=0 then zoomGoal=clamp(zoomGoal*1.133^(-math.sign(scroll)),day and size*.18 or 2.8,day and size*22 or (boil or hug or tree) and size*22 or 94) end
+		end
+	end
+	local function follow(dt)
+		if boil or hug or tree then
+			local goal=pos+(Y*(4.97-1.771*stance)+facing*(.27+1.441*stance))*size
+			if tree then goal+=Y*tree.height end
+			if hug then goal+=Y*size*(hug.lift or 0)*.55 end
+			local distance,angle=zoomGoal,pitch
+			if tree and act and act.watch and not orbit and not tree.low then distance=max(distance,(goal-act.watch).Magnitude*1.57)*1.01 end
+			local low=(boil or hug or tree).low and not orbit
+			if orbit then
+				goal=basis*(faceTarget*size)
+				distance*=tree and .118 or .217
+			elseif low then
+				goal=pos+(Y*.86+facing*3.47)*size
+				distance*=tree and .514 or .419
+				if act and act.watch then
+					goal=goal:Lerp(act.watch,pulse(act.t,0,.64,act.len-.66,act.len))
+				end
+				angle=clamp(angle,-1.23,tree and .57 or .122)
+			elseif act and act.watch then
+				local strength=tree and (.21+.214*ease(tree.height/size,2.77,10.6)) or act.id=="Knell" and .694 or .268
+				goal=goal:Lerp(act.watch,strength*pulse(act.t,0,.93,act.len-.96,act.len))
+			end
+			ctr=ctr:Lerp(goal,rate(dt,orbit and (tree and 26 or 12) or low and 8 or 5.85))
+			zoom=mix(zoom,distance,rate(dt,5.673))
+			local rot=frame(O,heading,Y)*A(angle,0,0)
+			local offset=-rot.LookVector*zoom
+			local wall=workspace:Spherecast(ctr,.44,offset,rp) or cast(ctr,offset)
+			local want=wall and max(.38,wall.Distance-.13) or zoom
+			clearance=min(want,mix(clearance,want,rate(dt,9)))
+			local kick=cfg.Shake*min(2.35,shake)*min(clearance,10*size)
+			local nudge=V(sin(29*clock)*.0078,sin(clock*24)*.0142,cos(clock*35)*.007)*kick
+			cam.CameraType=Enum.CameraType.Scriptable
+			cam.FieldOfView=57.4
+			cam.CFrame=CF(ctr)*rot*CF(nudge.X,nudge.Y,clearance+nudge.Z)*A(0,0,.0056*shake*cfg.Shake*cos(26*clock))
+			cam.Focus=CF(ctr)
+			return
+		end
+		if day then
+			if day.rescale then
+				zoomGoal=12.367*size zoom=zoomGoal clearance=zoom day.rescale=false
+				ctr=pos+Y*4.86*size+facing*2.08*size
+			end
+			local goal=pos+(Y*(4.86-.92*stance)+facing*2.08)*size
+			local distance=zoomGoal
+			local angle=pitch
+			local low=day.low and not orbit
+			if orbit then
+				goal=day.head or goal distance*=.394
+			elseif low then
+				goal=pos+(Y*.397+facing*1.675)*size
+				local target=act and (act.watch or act.mark)
+				if target then
+					goal=goal:Lerp(target+Y*min(size*.084,4.31),pulse(act.t,0,.92,act.len-.88,act.len))
+				end
+				distance*=.247
+				if target then distance=mix(distance,min(69,distance),pulse(act.t,0,.91,act.len-.88,act.len)) end
+				angle=clamp(angle,-1.13,.061)
+			end
+			ctr=ctr:Lerp(goal,rate(dt,low and 11.795 or 3.437))
+			zoom=mix(zoom,distance,rate(dt,4))
+			local rot=frame(O,heading,Y)*A(clamp(angle,-1.36,.431),0,0)
+			local offset=-rot.LookVector*zoom
+			local wall=cast(ctr,offset)
+			local want=wall and max(1,wall.Distance-.14) or zoom
+			clearance=min(want,mix(clearance,want,rate(dt,7)))
+			local kick=cfg.Shake*min(1.63,shake)*min(clearance,10*size)
+			local nudge=V(sin(29*clock)*.0046,sin(clock*22)*.012,cos(clock*35)*.002)*kick
+			cam.CameraType=Enum.CameraType.Scriptable
+			cam.FieldOfView=57
+			cam.CFrame=CF(ctr)*rot*CF(nudge.X,nudge.Y,clearance+nudge.Z)*A(0,0,.003*shake*cfg.Shake*cos(26*clock))
+			cam.Focus=CF(ctr)
+			return
+		end
+		local height=cfg.focus
+		if kind==1 then height-=1.682*max(rest,stance)
+		elseif kind==5 then height-=1.52*stance+1.79*prone+2.27*rest
+		elseif kind==2 then height-=1.54*stance+1.08*prone+2.27*rest
+		elseif kind==3 then height-=1.13*stance+2.12*prone+2.34*rest
+		elseif kind==6 then height-=1.57*stance+.83*prone
+		else height-=3.06*stance end
+		local goal=pos+up*(height*size)
+		if kind==6 and act and act.contact then
+			local u=pulse(act.t,0,math.min(act.contact*.91,.72),math.max(act.len-.583,.74),act.len)
+			goal+=size*(act.dir*1.152+act.dir:Cross(Y)*2.11-up*(act.id=="Split" and 1.66 or .41))*u
+		elseif kind==5 and act and act.id=="Skewer" then
+			local t=act.t
+			local u=pulse(t,0,.46,act.prey and 2.04 or .49,act.prey and 2.669 or .746)
+			local right=act.dir:Cross(Y)
+			goal+=size*(act.dir*1.41+right*(act.mirror or 1)*1.13-up*.7)*u
+		elseif kind==3 and act and act.id=="Kick" then
+			local u=pulse(act.t,0,act.contact,.12+act.contact,act.durA)
+			goal+=size*(act.dir*1.17-up*.88)*u
+		end
+		if kind==1 and act then
+			local t=act.t
+			local airborne=pulse(t,.024,.268,.368,.774)
+			local lock=pulse(t,.471,.977,act.prey and 3.975 or .886,act.prey and 5.408 or 1.347)
+			goal+=size*(up*(1.576*airborne*act.lift-1.567*lock)+act.dir*(.813*airborne+1.246*lock))
+		end
+		if kind==5 and tvIn then
+			local lift=ease(clock-tvIn.breakAt,3.62,5.51)
+			goal=goal-Y*(size*2.581*(1-lift))
+		end
+		if orbit and not tvIn then goal=basis*(faceTarget*size) end
+		if (goal-ctr).Magnitude>48 then ctr=goal end
+		ctr=ctr:Lerp(goal,rate(dt,orbit and 12 or 21))
+		local rot=frame(O,heading,Y)*A(pitch,0,0)
+		local follow=zoomGoal
+		if kind==5 and tvIn then follow*=mix(.617,1,ease(clock-tvIn.breakAt,3.43,5.421)) end
+		if kind==5 and not tvIn and not orbit then follow*=1-.175*stance+.065*prone end
+		zoom=mix(zoom,follow,rate(dt,kind==5 and 7 or 17))
+		local offset=-rot.LookVector*zoom
+		local wall=workspace:Spherecast(ctr,.49,offset,rp) or cast(ctr,offset)
+		local wanted=wall and max(.39,wall.Distance-.13) or zoom
+		clearance=min(wanted,mix(clearance,wanted,rate(dt,14)))
+		local nudge=V(sin(clock*77),sin(clock*94+.4),0)*min(shake,1.5)*cfg.Shake*.22*min(1,clearance/18)
+		if cam.CameraType~=Enum.CameraType.Scriptable then cam.CameraType=Enum.CameraType.Scriptable end
+		cam.CFrame=CF(ctr)*rot*CF(nudge.X,nudge.Y,clearance)
+		cam.Focus=CF(ctr)
+		local fade=clamp((size*(orbit and .67 or 1.08)-clearance)/max(.4,size*.64),0,.87)
+		if abs(parts[1].LocalTransparencyModifier-fade)>.01 then
+			for _,p in parts do p.LocalTransparencyModifier=fade end
+			local opacity=NumberSequence.new(fade)
+			for _,path in locks do
+				for _,b in path.curves do b.Transparency=opacity end
+			end
+		end
+	end
+	for _,k in ipairs({"W","A","S","D","LeftShift"}) do keys[k]=bind(ctx,k,k) end
+	local controls={Crawl="C",Prone="Z",Jump="Space",Dummy="X",Inspect="V",Help="K",Run="E"}
+	if kind~=4 then controls.Appear="T" controls.Rest="F" end
+	if tree then
+		controls.Thorn="MouseLeftButton" controls.Maw="J" controls.Briar="Q" controls.Rive="R"
+		controls.Nest="G" controls.Dive="Y" controls.Crown="B" controls.Cackle="H" controls.Prone=nil
+	elseif hug then
+		controls.Lash="MouseLeftButton" controls.Bite="J" controls.Pounce="Q" controls.Sunder="R"
+		controls.Clamp="G" controls.Whirl="Y" controls.Cast="B" controls.Chase="L" controls.Ambush="H"
+		controls.Prone=nil
+	elseif boil then
+		controls.Thorn="MouseLeftButton" controls.Feast="J" controls.Pale="Q"
+		controls.Rip="R" controls.Signal="G" controls.Knell="Y"
+		controls.Jump=nil controls.Prone=nil
+	elseif day then
+		controls.Pressure="MouseLeftButton" controls.Harvest="J" controls.Skyfall="Q"
+		controls.Split="R" controls.Scythe="G" controls.Collapse="Y" controls.Scale="B"
+		controls.Jump=nil controls.Prone=nil
+	elseif kind==1 then controls.Pounce="MouseLeftButton"
+	elseif kind==5 then
+		for k,v in pairs({Slash="MouseLeftButton",Lance="J",Skewer="Q",Talk="G",Signal="H"}) do controls[k]=v end
+	elseif kind==2 then
+		for k,v in pairs({Slash="MouseLeftButton",Lance="J",Devour="Q",Dash="L",Hook="R",Rend="B",Stomp="Y",Talk="G",Signal="H"}) do controls[k]=v end
+	elseif kind==3 then controls.Kick="MouseLeftButton" controls.Grab="Q"
+	elseif kind==6 then controls.Pulse="MouseLeftButton" controls.Hook="J" controls.Split="Q" controls.Reel="G"
+	else controls.Grab="MouseLeftButton" end
+	session.enable=function(state) ctx.Enabled=state ui.Visible=state tap=nil UIS.MouseBehavior=Enum.MouseBehavior.Default end
+	for id,key in controls do
+		keys[id]=bind(ctx,id,key)
+		on(keys[id].Pressed,function() if key~="MouseLeftButton" or not buttonUnderMouse() then press(id) end end)
+	end
+	if UIS.TouchEnabled then
+		local lookTouch
+		on(UIS.TouchStarted,function(input,processed)
+			if not processed and usable() and not lookTouch and input.Position.X>cam.ViewportSize.X*.42 then
+				lookTouch=input
+			end
+		end)
+		on(UIS.TouchMoved,function(input)
+			if input~=lookTouch or not usable() then return end
+			heading=tangent(CFrame.fromAxisAngle(Y,-input.Delta.X*.0052)*heading,Y)
+			pitch=clamp(pitch-input.Delta.Y*.0043,-1.39,1.32)
+		end)
+		on(UIS.TouchEnded,function(input)
+			if lookTouch==input then lookTouch=nil end
+		end)
+		on(UIS.WindowFocusReleased,function() lookTouch=nil end)
+		local actions={MouseLeftButton="Атака",J="Умение",Q="Q",E="Бег",C="Ниже",X="Цели",Space="Прыжок"}
+		local order={"MouseLeftButton","J","Q","E","C","X","Space"}
+		local slot=0
+		for _,key in order do
+			for id,binding in controls do
+				if binding~=key then continue end
+				local button=make("TextButton",ui,{
+					Name="Touch"..id,Text=actions[key],Font=Enum.Font.GothamBold,TextSize=13,
+					TextColor3=RGB(250,246,236),BackgroundColor3=RGB(29,29,35),
+					BackgroundTransparency=.16,BorderSizePixel=0,AnchorPoint=Vector2.new(1,1),
+					Position=UDim2.new(1,-20-(slot%3)*70,1,-105-math.floor(slot/3)*44),
+					Size=UDim2.fromOffset(65,39),ZIndex=12,
+				})
+				make("UICorner",button,{CornerRadius=UDim.new(0,8)})
+				make("InputBinding",keys[id],{UIButton=button})
+				slot+=1
+			end
+		end
+	end
+	local function held(k) return keys[k]:GetState() and 1 or 0 end
+	local nextRefresh,nextHud=0,0
+	local function tickFrame(raw)
+		local dt=min(.135,raw)
+		clock+=dt
+		if not root.Parent or not char.Parent or not cam.Parent then stop() return end
+		if clock>=nextRefresh then refresh() nextRefresh=clock+.18 end
+		if menuOpen then
+			clock-=dt
+			hum:Move(O,false) hum.Jump=false
+			UIS.MouseBehavior=Enum.MouseBehavior.Default UIS.MouseIconEnabled=true
+			return
+		end
+		local play=usable()
+		readView(play)
+		local touchMove=UIS.TouchEnabled and hum.MoveDirection or O
+		hum:Move(O,false)
+		hum.Jump=false
+		for p in pairs(muted[char] or {}) do
+			if p.Parent and p.LocalTransparencyModifier<1 then p.LocalTransparencyModifier=1 end
+		end
+		view=heading
+		local wish=play and not tvIn and view*(held("W")-held("S"))+view:Cross(up)*(held("D")-held("A")) or O
+		if play and not tvIn and wish.Magnitude<.01 and touchMove.Magnitude>.01 then
+			wish=plane(touchMove,up)
+		end
+		if wish.Magnitude>1 then wish=wish.Unit end
+		if wish.Magnitude>.01 and orbit then orbit=false end
+		if play and not act and not tvIn and not buttonUnderMouse() then
+			if keys.Lash and keys.Lash:GetState() then press("Lash") end
+			if keys.Thorn and keys.Thorn:GetState() then press("Thorn") end
+			if keys.Pressure and keys.Pressure:GetState() then press("Pressure") end
+			if keys.Slash and keys.Slash:GetState() then press("Slash") end
+			if keys.Kick and keys.Kick:GetState() then press("Kick") end
+			if keys.Pulse and keys.Pulse:GetState() then press("Pulse") end
+		end
+		local frameStart=pos
+		local steps=max(1,math.ceil(dt*(day and 42 or 70)))
+		for _=1,steps do
+			combat(dt/steps)
+			if not tvIn and not (kind==1 and act) then move(dt/steps,wish,running or held("LeftShift")==1) end
+		end
+		local targetDir=act and tangent(act.dir,up) or (wish.Magnitude>.01 and wish or facing)
+		local angle=math.atan2(up:Dot(facing:Cross(targetDir)),facing:Dot(targetDir))
+		facing=tangent(CFrame.fromAxisAngle(up,((boil or tree) and clamp(angle*rate(dt,act and 11 or 6.1),-dt*5.9,dt*5.9) or day and clamp(angle*rate(dt,1.89),-dt*.64,dt*.64) or angle*rate(dt,act and 28 or 14)))*facing,up)
+		if (boil or hug or tree) then stance=mix(stance,crouch and 1 or 0,rate(dt,3.8))
+		elseif day then stance=mix(stance,crouch and 1 or 0,rate(dt,1.63))
+		elseif kind==4 then
+			prone=clamp(prone+(crawl and 1.14 or -1.03)*dt,0,1)
+			stance=smooth(prone)
+		elseif kind==5 then
+			stance=mix(stance,crouch and 1 or 0,rate(dt,crouch and 10.1 or 8.6))
+			prone=mix(prone,crawl and ease(stance,.38,.91) or 0,rate(dt,crawl and 9.7 or 13.2))
+			rest=mix(rest,sit and 1 or 0,rate(dt,6))
+		else
+			stance=mix(stance,crouch and 1 or 0,rate(dt,9))
+			rest=mix(rest,sit and 1 or 0,rate(dt,6))
+			prone=mix(prone,crawl and 1 or 0,rate(dt,9))
+		end
+		local traveled=plane(pos-frameStart,Y).Magnitude
+		pace=mix(pace,(air or (kind==1 and act)) and 0 or clamp(traveled/max(.001,dt*cfg.speed),0,1),rate(dt,12))
+		basis=basis:Lerp(frame(pos,facing,up),rate(dt,22))
+		if not tree and not day and not boil and not hug and not tvIn then
+			local roof=cast(pos+up*.18,up*(10.44*cfg.size))
+			local tall=kind==4 and (10.25-6.5*stance) or kind==5 and (10.38-3.98*stance-3.67*prone) or 10.38
+			local capacity=roof and clamp((roof.Distance-.15)/tall,.48,cfg.size) or cfg.size
+			size=mix(size,capacity,rate(dt,11))
+		end
+		if autoIntro and not air and not act then beginArrival() end
+		if updateArrival then updateArrival() end
+		pose(dt)
+		if tree then tree.after() end
+		if hug then hug.contact() end
+		if boil then boil.draw() end
+		echoes()
+		for i=#fx,1,-1 do
+			local v=fx[i]
+			v.t+=dt
+			if v.t>=v.life then
+				v.p:Destroy()
+				fx[i]=fx[#fx] fx[#fx]=nil
+			else v.run(v.t/v.life,v.t) end
+		end
+		shake*=math.exp(-dt*6.35) noise*=math.exp(-dt*5)
+		follow(dt)
+		overlay.Saturation=-.17
+		overlay.TintColor=RGB(255,250,242)
+		overlay.Contrast=.075+noise*.15
+		if tree then tree.grade(dt) elseif boil then boil.grade(dt) elseif hug then hug.grade(dt) end
+		if day then day.sky(dt) end
+		if clock>=nextHud then dryBlood() hud() nextHud=clock+.04 end
+	end
+	refresh()
+	local roof=cast(pos+up*.18,up*(10.44*cfg.size))
+	if not tree and not day and not boil and not hug and roof then size=clamp((roof.Distance-.15)/10.38,.48,cfg.size) end
+	startCamera()
+	if autoIntro and not air then beginArrival() end
+	if kind==5 and tvIn then ctr-=Y*(size*2.581) zoom=zoomGoal*.617 clearance=zoom end
+	Run:BindToRenderStep(ROOT,Enum.RenderPriority.Camera.Value+10,function(dt)
+		if current~=session then return end
+		local ok,err=xpcall(tickFrame,debug.traceback,dt)
+		if not ok then stop() warn("[Morph GUI] "..tostring(err)) end
+	end)
+end
+local function mountMenu()
+	local Tween=game:GetService("TweenService")
+	local off,scale=UDim2.fromOffset,UDim2.fromScale
+	local v2=Vector2.new
+	local L,R,C=Enum.TextXAlignment.Left,Enum.TextXAlignment.Right,Enum.TextXAlignment.Center
+	local mono,bold,heavy,normal=Enum.Font.Code,Enum.Font.GothamBold,Enum.Font.GothamBlack,Enum.Font.GothamMedium
+	local cloud,gray,dusk,night=RGB(250,246,236),RGB(167,167,174),RGB(32,32,38),RGB(15,15,19)
+	local fire,rose=RGB(223,55,47),RGB(255,97,77)
+	local function animate(item,t,props)
+		local tw=Tween:Create(item,TweenInfo.new(t,Enum.EasingStyle.Quart,Enum.EasingDirection.Out),props)
+		tw:Play()
+		return tw
+	end
+	local function rect(parent,name,x,y,w,h,col,op,z)
+		return make("Frame",parent,{Name=name,Position=off(x,y),Size=off(w,h),BackgroundColor3=col,
+			BorderSizePixel=0,BackgroundTransparency=op or 0,ZIndex=z or 1})
+	end
+	local function outline(item,col,opacity,width)
+		return make("UIStroke",item,{Color=col,Thickness=width or 1,Transparency=opacity or 0,ApplyStrokeMode=Enum.ApplyStrokeMode.Border})
+	end
+	local function rounded(item,r)
+		make("UICorner",item,{CornerRadius=UDim.new(0,r)})
+		return item
+	end
+	local function uiText(parent,str,x,y,w,h,sz,font,color,align,z)
+		return make("TextLabel",parent,{Name="Caption",Position=off(x,y),Size=off(w,h),Text=str,
+			BackgroundTransparency=1,Font=font or normal,TextSize=sz,TextColor3=color or cloud,
+			TextXAlignment=align or L,ZIndex=z or 5})
+	end
+	local function clickArea(parent,name,x,y,w,h,z)
+		return make("TextButton",parent,{Name=name,AutoButtonColor=false,BackgroundTransparency=1,Text="",
+			Position=off(x,y),Size=off(w,h),ZIndex=z or 12})
+	end
+	local function fadeRamp(ob,rotation,a,b,c)
+		return make("UIGradient",ob,{Rotation=rotation,Color=ColorSequence.new({
+			ColorSequenceKeypoint.new(0,a),ColorSequenceKeypoint.new(.5,b),ColorSequenceKeypoint.new(1,c)})})
+	end
+	local function bar(parent,x,y,w,h,color,angle,z,trans)
+		local box=rect(parent,"Line",x,y,w,h,color,trans,z or 6)
+		box.AnchorPoint=v2(.5,.5) box.Rotation=angle
+		return box
+	end
+	local function hover(button,bg,base,over)
+		button.MouseEnter:Connect(function() animate(bg,.16,{BackgroundColor3=over}) end)
+		button.MouseLeave:Connect(function() animate(bg,.21,{BackgroundColor3=base}) end)
+	end
+	local function mark(parent,x,y,s)
+		for i=-1,1 do
+			bar(parent,x+i*9*s,y-i*3*s,5*s,(i==0 and 35 or 27)*s,fire,22,6)
+		end
+	end
+	local veil=rect(hub,"Curtain",0,0,1,1,RGB(3,3,7),.24)
+	veil.Size=scale(1,1)
+	local board=rounded(rect(veil,"Morph GUI",0,0,1040,616,night),14)
+	board.AnchorPoint=v2(.5,.5) board.Position=scale(.5,.5)
+	local scaler=make("UIScale",board,{Scale=.9})
+	outline(board,RGB(90,83,84),.21)
+	local dock=rounded(rect(hub,"OpenMorphs",20,0,124,39,night,.08,4),7)
+	dock.Position=UDim2.new(0,20,1,-61) dock.Visible=false
+	outline(dock,RGB(121,98,97),.17)
+	mark(dock,18,19,.52)
+	uiText(dock,"ОБЛИКИ",37,0,65,39,12,bold)
+	uiText(dock,"N",97,0,18,39,15,mono,rose,C)
+	local dockBtn=clickArea(dock,"Open",0,0,124,39)
+	buttonUnderMouse=function()
+		if not dock.Visible then return false end
+		local p=UIS:GetMouseLocation()-Gui:GetGuiInset()-dock.AbsolutePosition
+		return p.X>=-2 and p.Y>=-2 and p.X<=dock.AbsoluteSize.X+2 and p.Y<=dock.AbsoluteSize.Y+2
+	end
+	mark(board,43,41,1)
+	uiText(board,"MORPH",76,17,138,46,34,heavy)
+	uiText(board,"GUI",202,17,70,46,34,heavy,rose)
+	rect(board,"Rule",25,82,990,1,RGB(63,59,64),.25)
+	local soundBox=rounded(rect(board,"Audio",780,21,169,41,dusk),7)
+	local bars={}
+	for i=1,5 do bars[i]=bar(soundBox,18+4*i,20.5,2,9,rose,0,5) end
+	local soundText=uiText(soundBox,"Звук включён",54,0,112,41,14,bold)
+	local soundButton=clickArea(soundBox,"Sound",0,0,169,41)
+	hover(soundButton,soundBox,dusk,RGB(52,48,53))
+	local cross=rounded(rect(board,"Exit",971,21,43,41,dusk),7)
+	for _,i in ipairs({-1,1}) do bar(cross,21,20,19,2,cloud,i*45) end
+	local exitButton=clickArea(cross,"Close",0,0,43,41)
+	hover(exitButton,cross,dusk,RGB(134,49,46))
+	uiText(board,"ВЫБОР ОБЛИКА",27,92,245,31,15,bold,gray)
+	uiText(board,string.format("%02d",#choices),300,92,35,31,16,mono,gray,R)
+	local tiles={}
+	local function viewport(parent,name,x,y,w,h,z)
+		local vp=make("ViewportFrame",parent,{Name=name,Position=off(x,y),Size=off(w,h),BackgroundTransparency=1,
+			Ambient=RGB(155,146,153),LightColor=RGB(255,227,204),LightDirection=V(-.76,-.81,.65),ZIndex=z})
+		local c=make("Camera",vp,{FieldOfView=31})
+		vp.CurrentCamera=c
+		return vp,c
+	end
+	for slot,i in choices do
+		local data=catalog[i]
+		local y=126+79*(slot-1)
+		local tile=rounded(rect(board,data.id,25,y,312,72,RGB(29,29,35)),8)
+		local rim=outline(tile,RGB(64,62,69),.45)
+		local avatar=rounded(rect(tile,"Portrait",8,12,74,47,RGB(53,50,54)),5)
+		local shades={RGB(162,76,64),RGB(116,83,86),RGB(76,92,109),RGB(80,110,117),RGB(140,90,66),RGB(110,91,55),RGB(112,138,152),RGB(185,65,56),RGB(41,97,181),RGB(140,113,74)}
+		fadeRamp(avatar,51,shades[i],RGB(50,45,51),RGB(22,23,29))
+		local vp,cam=viewport(avatar,"PortraitView",0,0,74,47,3)
+		rounded(vp,5)
+		local title=uiText(tile,data.title,94,10,188,28,19,bold)
+		local tag=uiText(tile,data.tag,94,36,184,22,15,normal,gray)
+		local idx=uiText(tile,string.format("%02d",slot),265,23,30,26,15,mono,gray,R)
+		local key=clickArea(tile,"Select"..i,0,0,312,72)
+		tiles[i]={bg=tile,rim=rim,title=title,tag=tag,num=idx,key=key,cam=cam,vp=vp,y=y}
+		key.MouseEnter:Connect(function()
+			if selected~=i then animate(tile,.2,{BackgroundColor3=RGB(46,45,51),Position=off(29,y)}) end
+		end)
+		key.MouseLeave:Connect(function()
+			if selected~=i then animate(tile,.2,{BackgroundColor3=RGB(29,29,35),Position=off(25,y)}) end
+		end)
+	end
+	local activeBar=rounded(rect(board,"Selection",23,141,4,68,rose,0,8),2)
+	local resetBox=rounded(rect(board,"Reset",25,542,312,50,RGB(28,28,33)),7)
+	outline(resetBox,RGB(68,66,73),.3)
+	local resetButton=clickArea(resetBox,"Avatar",0,0,312,50)
+	uiText(resetBox,"Вернуть аватар",17,0,239,50,16,bold)
+	uiText(resetBox,"M",265,0,30,50,17,mono,gray,C)
+	hover(resetButton,resetBox,RGB(28,28,33),RGB(48,46,52))
+	local stage=rounded(rect(board,"Viewer",360,104,655,404,RGB(22,21,26)),9)
+	stage.ClipsDescendants=true
+	outline(stage,RGB(69,60,66),.16)
+	local horizon=fadeRamp(stage,89,RGB(92,88,103),RGB(234,177,170),RGB(117,89,108))
+	for i=1,26 do
+		local x=i*25
+		rect(stage,"Grid",x,0,1,404,RGB(239,197,174),.97,1)
+	end
+	for i=1,16 do rect(stage,"Grid",0,i*25,655,1,RGB(239,197,174),.97,1) end
+	local redSky=RGB(176,51,41)
+	for i=1,28 do
+		local r=283-i*6
+		local glow=rounded(rect(stage,"Glow",329-r,201-r,2*r,2*r,redSky,.968,2),r)
+		fadeRamp(glow,90,RGB(85,39,48),RGB(255,224,217),RGB(119,103,103))
+	end
+	for _,r in ipairs({164,171}) do
+		local ring=rounded(rect(stage,"Orbit",329-r,200-r,r*2,r*2,cloud,1,3),r)
+		outline(ring,RGB(225,136,112),.724)
+	end
+	for j=0,71 do
+		local a=j*tau/72
+		bar(stage,329+cos(a)*177,200+sin(a)*177,j%6==0 and 11 or 4,1,RGB(244,158,129),j*5,3,j%6==0 and .34 or .64)
+	end
+	for _,s in ipairs({-1,1}) do
+		for _,k in ipairs({-1,1}) do
+			local x,y=327.5+308*s,202+183*k
+			bar(stage,x-7*s,y,15,1,gray,0,6,.24)
+			bar(stage,x,y-7*k,1,15,gray,0,6,.24)
+		end
+	end
+	local dust={}
+	local rng=Random.new(4781)
+	for i=1,36 do
+		local d=i%4==0 and 3 or 2
+		local p=rect(stage,"Mote",0,0,d,d,i%3==0 and rose or RGB(255,199,151),.5,4)
+		dust[i]={p,rng:NextNumber(23,632),rng:NextNumber(0,395),rng:NextNumber(5,21)}
+	end
+	local vp,cam=viewport(stage,"Model",0,0,655,404,5)
+	local viewer=clickArea(stage,"Rotate",0,0,655,404,7)
+	local dot=rounded(rect(stage,"Signal",35,34,7,7,rose,0,8),5)
+	local counter=uiText(stage,"07 / 07",52,23,105,28,15,mono,cloud,L,8)
+	local viewHint=uiText(stage,"Перетащи для поворота",32,353,174,25,14,normal,gray,L,8)
+	local focusBox=rounded(rect(stage,"Magnify",503,337,119,38,RGB(38,36,43),.1,8),6)
+	outline(focusBox,RGB(107,90,91),.52)
+	local focusButton=clickArea(focusBox,"Zoom",0,0,119,38,11)
+	local focusLabel=uiText(focusBox,"Лицо",40,0,69,38,15,bold,cloud,C,9)
+	outline(rounded(rect(focusBox,"Lens",16,10,12,12,cloud,1,9),9),cloud,0,1.7)
+	bar(focusBox,30,24,8,2,cloud,48,9)
+	hover(focusButton,focusBox,RGB(38,36,43),RGB(64,55,62))
+	local name=uiText(board,"Elder Mimic",361,518,383,44,32,heavy)
+	local desc=uiText(board,"",362,563,401,32,15,normal,gray)
+	local primary=rounded(rect(board,"Morph",768,532,247,60,fire),8)
+	local gradient=fadeRamp(primary,17,RGB(251,240,240),RGB(255,255,255),RGB(215,195,191))
+	local mainText=uiText(primary,"Превратиться",17,0,187,59,20,bold,cloud,C)
+	bar(primary,215,30,19,2,cloud,0)
+	bar(primary,221,26,11,2,cloud,45)
+	bar(primary,221,34,11,2,cloud,-45)
+	local apply=clickArea(primary,"Apply",0,0,247,60)
+	hover(apply,primary,fire,RGB(250,76,59))
+	local testPose,lowPose,helping=false,0,false
+	local poseBox=rounded(rect(stage,"Stance",503,289,119,38,RGB(38,36,43),.1,8),6)
+	outline(poseBox,RGB(107,90,91),.52)
+	local poseBtn=clickArea(poseBox,"Pose",0,0,119,38,11)
+	bar(poseBox,24,19,12,12,rose,45,9)
+	bar(poseBox,24,19,8,8,night,45,9)
+	local poseText=uiText(poseBox,"Поза",37,0,74,38,15,bold,cloud,C,9)
+	hover(poseBtn,poseBox,RGB(38,36,43),RGB(64,55,62))
+	local helpBox=rounded(rect(board,"Controls",579,21,188,41,dusk),7)
+	uiText(helpBox,"Управление",13,0,129,41,15,bold,cloud,C)
+	local helpKey=rounded(rect(helpBox,"Key",145,9,25,23,RGB(51,50,59),0,4),4)
+	uiText(helpKey,"K",0,0,25,22,15,mono,cloud,C,5)
+	local helpBtn=clickArea(helpBox,"Keymap",0,0,188,41)
+	hover(helpBtn,helpBox,dusk,RGB(52,48,53))
+	local instructions=rounded(rect(stage,"Keymap",0,0,655,404,RGB(17,16,22),.04,18),9)
+	instructions.Visible=false
+	uiText(instructions,"УПРАВЛЕНИЕ",28,16,300,38,19,heavy,rose,L,19)
+	local activeHelp=uiText(instructions,"",339,17,287,38,17,bold,cloud,R,19)
+	rect(instructions,"Rule",28,64,599,1,RGB(76,71,77),0,19)
+	local common={{"WASD","Движение"},{"Shift / E","Бег"},{"Пробел","Прыжок"},{"ПКМ","Вращать камеру"},{"Колесо","Приблизить"},{"V","Фокус на лице"},{"X","Поставить манекены"},{"N / M","Меню / аватар"}}
+	local commonRows={}
+	local bindings={
+		[8]={{"ЛКМ","Шипы по очереди"},{"ПКМ / J","Притянуть к пасти"},{"Q","Колья из земли"},{"R","Разорвать нитями"},{"G","Паралич и распад"},{"Y","Удар головой"},{"C / T","Наклон / появление"},{"F","Камера у цели"}},
+		[9]={{"ЛКМ","Серия из трёх ударов"},{"ПКМ / J","Схватить и укусить"},{"Q / R","Прыжок / разрыв"},{"G / Y","Тиски / вихрь"},{"B / L","Бросок / погоня"},{"H","Засада"},{"C / T","Наклон / появление"},{"F","Камера у цели"}},
+	}
+	local helpRows={}
+	for col=1,2 do
+		for j=1,8 do
+			local x,y=28+(col-1)*309,79+(j-1)*36
+			local slot=rounded(rect(instructions,"Key",x,y,87,27,RGB(48,44,52),0,19),4)
+			local key=uiText(slot,"",0,0,87,27,14,bold,cloud,C,20)
+			local note=uiText(instructions,"",x+98,y,204,27,15,normal,cloud,L,20)
+			if col==1 then commonRows[j]={key,note} key.Text=common[j][1] note.Text=common[j][2]
+			else helpRows[j]={slot,key,note} end
+		end
+	end
+	local helpDismiss=clickArea(instructions,"Dismiss",0,0,655,404,22)
+	uiText(instructions,"Нажми здесь, чтобы вернуться к модели",27,364,602,28,14,normal,gray,C,21)
+	local function setHelp(state)
+		helping=state instructions.Visible=state
+		if not state then return end
+		for j,pair in commonRows do
+			local label=selected==10 and ({[1]={"WASD","Полёт"},[3]={"Пробел / C","Подъём / спуск"},[6]={"Удерж. ЛКМ","Серия проколов"}})[j] or selected==8 and ({[2]={"Shift / E","Ускорить скольжение"},[3]={"Удерж. ЛКМ","Серия выпадов"}})[j] or selected==7 and ({[2]={"Shift / E","Широкий шаг"},[3]={"B","Сменить масштаб"},[6]={"V","Фокус на голове"}})[j] or common[j]
+			pair[1].Text=label[1] pair[2].Text=label[2]
+		end
+		local keys=bindings[selected]
+		activeHelp.Text=catalog[selected].title
+		for j,r in helpRows do
+			r[1].Visible=keys[j]~=nil
+			r[2].Text=keys[j] and keys[j][1] or ""
+			r[3].Text=keys[j] and keys[j][2] or ""
+		end
+		instructions.Position=off(0,20)
+		animate(instructions,.22,{Position=off(0,0)})
+	end
+	local function poseToggle()
+		testPose=not testPose
+		poseText.Text=testPose and "Стойка" or "Поза"
+		poseText.TextColor3=testPose and rose or cloud
+	end
+	local yaw,zoom,zoomGoal,drag,display=0,0,0,nil,nil
+	local cue=0
+	local viewers={}
+	local function aim(c,at,distance,angle,tilt)
+		local cf=CF(at)*A(0,angle,0)*A(tilt or 0,0,0)*CF(0,0,-distance)
+		c.CFrame=CFrame.lookAt(cf.Position,at)
+	end
+	local pending=uiText(stage,"",36,147,583,56,25,heavy,cloud,C,8)
+	local pendingNote=uiText(stage,"",36,197,583,57,15,normal,gray,C,8)
+	local function maskUi()
+		local failed=display and display.failed
+		local blocked=failed or (selected==1 and not sculptParts) or (selected==8 and not shroudBase) or (selected==9 and not plushReady)
+		pending.Visible=blocked
+		pendingNote.Visible=blocked
+		viewHint.Visible=not blocked
+		poseBox.Visible=not blocked
+		focusButton.Parent.Visible=not blocked
+		if not blocked then return end
+		if failed then
+			pending.Text="Не удалось собрать модель"
+			pendingNote.Text="Выбери другой облик или повтори загрузку. Подробности в Output."
+			mainText.Text="Повторить"
+			return
+		end
+		if selected==9 then
+			pending.Text=plushDone and "Модель недоступна" or "Загрузка Huggy Wuggy"
+			pendingNote.Text=plushDone and "Проверь доступ к сеткам или добавь Huggy Wuggy в Workspace." or "Пока можно выбрать другой облик"
+			mainText.Text=plushDone and "Повторить" or "Загрузка…"
+			return
+		end
+		if selected==8 then
+			pending.Text=shroudDone and "Модель недоступна" or "Загрузка The Boiled One"
+			pendingNote.Text=shroudDone and "Проверь доступ к сеткам или добавь TheBoiledOne в Workspace." or "Пока можно выбрать другой облик"
+			mainText.Text=shroudDone and "Повторить" or "Загрузка…"
+			return
+		end
+		pending.Text=faceStatus
+		pendingNote.Text=fetching and "Пока можно выбрать другой облик" or "Проверь доступ плейса к сеткам и текстуре.\nПодробности загрузки в Output."
+		mainText.Text=fetching and "Загрузка…" or "Повторить"
+	end
+	local function newView(i)
+		local world=make("WorldModel",nil,{Name=catalog[i].id})
+		local body=make("Model",world,{Name="Display"})
+		if (i==1 and not sculptParts) or (i==8 and not shroudBase) or (i==9 and not plushReady) then
+			local still=make("WorldModel",tiles[i].vp,{Name="Loading"})
+			return {world=world,still=still,sculpt=false,drive=function() return V(0,4.51,0) end}
+		end
+		local ok,drive,focus=xpcall(function()
+			local animateRig=makeRig(i,body,world,{})
+			return animateRig,animateRig({clock=1.81},1/60)
+		end,debug.traceback)
+		if not ok then
+			warn("[Morph GUI] "..catalog[i].title.." / "..tostring(drive))
+			world:ClearAllChildren()
+			local still=make("WorldModel",tiles[i].vp,{Name="Unavailable"})
+			return {world=world,still=still,failed=true,drive=function() return Y*4 end}
+		end
+		local tile=tiles[i]
+		local still=world:Clone()
+		still.Parent=tile.vp
+		local lengths={4.95,4.27,3.98,6.96,4.52,6.99,23.1,4.52,5.08,1.9}
+		if i==7 then aim(tile.cam,V(0,5,-2.14),lengths[i],-1.896,.02)
+		else aim(tile.cam,focus+Y*(i==10 and 0 or i==4 and -.446 or -.27),lengths[i],-.23,.036) end
+		return {world=world,drive=drive,focus=focus,still=still,sculpt=sculptParts~=nil,fuzzy=plushReady==true,clad=shroudBase==true,carved=willowArt.ready}
+	end
+	local function choose(i)
+		selected=i
+		lowPose=0 testPose=false poseText.Text="Поза" poseText.TextColor3=cloud setHelp(false)
+		yaw=i==10 and -.233 or i==8 and .056 or i==7 and -1.855 or -.20 zoom=0 zoomGoal=0 drag=nil
+		if display then display.world.Parent=nil end
+		if not viewers[i] then viewers[i]=newView(i) end
+		display=viewers[i] display.world.Parent=vp
+		cue=os.clock()
+		focusLabel.Text=i==7 and "Голова" or "Лицо"
+		local spec=catalog[i]
+		name.Text=spec.title desc.Text=spec.desc
+		counter.Text=string.format("%02d / %02d",table.find(choices,i),#choices)
+		name.Position=off(375,518) name.TextTransparency=.64
+		desc.TextTransparency=1
+		animate(name,.38,{TextTransparency=0,Position=off(361,518)})
+		animate(desc,.42,{TextTransparency=0})
+		mainText.Text=current and current.kind==i and "Продолжить" or "Превратиться"
+		animate(activeBar,.31,{Position=off(23,tiles[i].y+2)})
+		for n,t in tiles do
+			local hot=n==i
+			animate(t.bg,.235,{BackgroundColor3=hot and RGB(57,30,34) or RGB(29,29,35),Position=off(25,t.y)})
+			animate(t.rim,.215,{Color=hot and RGB(222,76,65) or RGB(64,62,69),Transparency=hot and .09 or .45})
+			t.num.TextColor3=hot and rose or gray
+			t.tag.TextColor3=hot and RGB(255,154,133) or gray
+		end
+	end
+	local function switchFocus()
+		zoomGoal=1-zoomGoal yaw=selected==7 and -1.887 or -.12
+		focusLabel.Text=zoomGoal==0 and (selected==7 and "Голова" or "Лицо") or "Целиком"
+	end
+	local function setSound()
+		SETTINGS.Sound=not SETTINGS.Sound
+		soundText.Text=SETTINGS.Sound and "Звук включён" or "Звук выключен"
+		if current then current.audio(SETTINGS.Sound) end
+	end
+	local function renderGui(dt)
+		if not menuOpen or not display then return end
+		local function refreshView(index,ready,flag)
+			local old=viewers[index]
+			if not ready or not old or old.failed or old[flag] then return end
+			local replacement=newView(index)
+			viewers[index]=replacement
+			if display==old then
+				display=replacement
+				display.world.Parent=vp
+			end
+			old.world:Destroy()
+			old.still:Destroy()
+		end
+		refreshView(10,willowArt.ready,"carved")
+		refreshView(9,plushReady,"fuzzy")
+		refreshView(8,shroudBase,"clad")
+		refreshView(1,sculptParts,"sculpt")
+		if pending.Visible and (selected==1 and sculptParts or selected==8 and shroudBase or selected==9 and plushReady) then
+			mainText.Text=current and current.kind==selected and "Продолжить" or "Превратиться"
+		end
+		maskUi()
+		local t=os.clock()
+		local k=t-cue
+		local now=workspace.CurrentCamera
+		if not now then return end
+		local screen=now.ViewportSize
+		local factor=math.min((screen.X-38)/1040,(screen.Y-72)/616,1.31)
+		scaler.Scale=math.max(.15,factor)
+		local pulseK=.5+.5*math.sin(3*t)
+		dot.BackgroundTransparency=.45*pulseK
+		for i,part in bars do
+			part.Size=off(2,SETTINGS.Sound and 6+12*(.5+.5*math.sin(t*5+i*1.77)) or 3)
+		end
+		for i,r in dust do
+			r[1].Position=off(r[2]+8*math.sin(.66*t+i),(r[3]-t*r[4])%408)
+			r[1].BackgroundTransparency=.62+.28*math.sin(t*2.15+i)
+		end
+		zoom=mix(zoom,zoomGoal,rate(dt,11))
+		local i=selected
+		if helping then return end
+		lowPose=mix(lowPose,testPose and 1 or 0,rate(dt,7))
+		local crawl=i==4 and lowPose or 0
+		local ok,subject=pcall(display.drive,{clock=1.64+k,stance=crawl,prone=crawl,rest=i==4 and 0 or lowPose},dt)
+		if not ok then
+			warn("[Morph GUI] "..catalog[i].title.." / "..tostring(subject))
+			display.failed=true
+			display.drive=function() return Y*4 end
+			maskUi()
+			return
+		end
+		local target=i==7 and V(0,5,-2.21) or i==8 and V(-.28,5,0) or V(0,catalog[i].focus, i==1 and -.744 or 0)
+		target=target:Lerp(({V(0,2.88,-1.23),V(0,2.58,-1.11),V(0,2.464,-1.18),V(0,2,-1),V(0,2.7,-1.15),V(0,5.97,-.63),V(0,3.59,-2.24),V(-.32,3.13,-1.92),V(0,4.02,-1.47),V(0,4.92,-.38)})[i],lowPose)
+		local wide=({19.81,21.13,20.86,21.49,21.52,21.8,22.72,21.82,21.7,21.64})[i]-lowPose*({3.31,1.66,1.53,3.98,1.66,4.21,4.27,5.55,3.55,.29})[i]
+		local tight=({5.12,3.81,3.24,6.32,3.73,6.89,10.15,4.58,5.68,2.34})[i]
+		local ctr=target:Lerp(subject+Y*(i==10 and 0 or i==4 and -.226 or -.114),zoom)
+		local distance=mix(wide,tight,zoom)*(1+.082*(1-ease(k,0,.62)))
+		aim(cam,ctr,distance,yaw-.176*lowPose+.115*math.sin(t*.68)-.243*(1-ease(k,0,.58)),.048-.056*zoom+.16*lowPose*(1-zoom))
+	end
+	local menuCount=0
+	showMenu=function()
+		if not alive or changing then return end
+		menuCount+=1 menuOpen=true
+		if current then current.enable(false) end
+		UIS.MouseBehavior=Enum.MouseBehavior.Default UIS.MouseIconEnabled=true
+		dock.Visible=false veil.Visible=true
+		board.Position=scale(.5,.57)
+		veil.BackgroundTransparency=1
+		animate(veil,.26,{BackgroundTransparency=.22})
+		animate(board,.36,{Position=scale(.5,.515)})
+		choose(active or selected)
+		renderGui(0)
+	end
+	closeMenu=function()
+		menuCount+=1
+		local stamp=menuCount
+		drag=nil menuOpen=false changing=true
+		animate(veil,.17,{BackgroundTransparency=1})
+		animate(board,.17,{Position=scale(.5,.54)})
+		task.delay(.174,function()
+			if not alive or menuCount~=stamp then return end
+			veil.Visible=false dock.Visible=true changing=false
+			if current then current.enable(true) end
+		end)
+	end
+	local handlers={}
+	local function connect(signal,fn) handlers[#handlers+1]=signal:Connect(fn) end
+	local function enter(c,index,ticket)
+		if not c or not alive then return end
+		local function recover(reason)
+			if not alive or ticket~=spawnTicket or me.Character~=c then return end
+			stop()
+			active=nil
+			wanted=false
+			warn("[Morph GUI] "..tostring(reason))
+			task.delay(.2,function()
+				if alive and ticket==spawnTicket and not menuOpen and not current then showMenu() end
+			end)
+		end
+		local h=c:WaitForChild("Humanoid",12)
+		local p=c:WaitForChild("HumanoidRootPart",12)
+		if ticket~=spawnTicket or not wanted or not alive or me.Character~=c then return end
+		if not h or not h:IsA("Humanoid") or not p or not p:IsA("BasePart") then
+			recover("Для облика нужны Humanoid и HumanoidRootPart")
+			return
+		end
+		if h.Health<=0 then return end
+		local ok,err=xpcall(start,debug.traceback,c,h,p,index)
+		if not ok then
+			recover(err)
+		elseif current and menuOpen then
+			current.enable(false)
+		end
+	end
+	local function resetAvatar()
+		spawnTicket+=1 active=nil wanted=false retainedPosition=nil
+		stop()
+		if menuOpen then closeMenu() end
+	end
+	chooseMorph=function(index)
+		if changing or not alive then return end
+		local view=viewers[index]
+		if view and view.failed then
+			view.world:Destroy()
+			view.still:Destroy()
+			viewers[index]=nil
+			if display==view then display=nil end
+			choose(index)
+			return
+		end
+		if index==9 and not plushReady then
+			if plushDone then fetchPlush() end
+			return
+		end
+		if index==8 and not shroudBase then
+			if shroudDone then fetchSignal() end
+			return
+		end
+		if current and current.kind==index then closeMenu() return end
+		if current then retainedPosition=current.where() end
+		stop()
+		active=index selected=index wanted=true spawnTicket+=1
+		closeMenu()
+		enter(me.Character,index,spawnTicket)
+	end
+	local function toggleMenu()
+		if changing or not alive or UIS:GetFocusedTextBox() or Gui.MenuIsOpen then return end
+		if menuOpen then closeMenu() else showMenu() end
+	end
+	connect(me.CharacterAdded,function(c)
+		if wanted and active then task.defer(enter,c,active,spawnTicket) end
+	end)
+	connect(me.CharacterRemoving,function() retainedPosition=nil stop() end)
+	connect(toggle.Pressed,function()
+		if not alive or changing or UIS:GetFocusedTextBox() or Gui.MenuIsOpen then return end
+		if current or menuOpen then resetAvatar() else showMenu() end
+	end)
+	connect(bind(ctrl,"Menu","N").Pressed,toggleMenu)
+	connect(dockBtn.Activated,toggleMenu)
+	connect(exitButton.Activated,toggleMenu)
+	connect(apply.Activated,function() chooseMorph(selected) end)
+	connect(resetButton.Activated,resetAvatar)
+	connect(focusButton.Activated,switchFocus)
+	connect(poseBtn.Activated,poseToggle)
+	connect(helpBtn.Activated,function() setHelp(not helping) end)
+	connect(helpDismiss.Activated,function() setHelp(false) end)
+	connect(soundButton.Activated,setSound)
+	for i,t in tiles do
+		connect(t.key.Activated,function() if menuOpen then choose(i) end end)
+	end
+	connect(viewer.InputBegan,function(input)
+		local k=input.UserInputType
+		if k==Enum.UserInputType.MouseButton1 or k==Enum.UserInputType.Touch then
+			drag={x=input.Position.X,yaw=yaw,touch=k==Enum.UserInputType.Touch and input}
+		end
+	end)
+	connect(UIS.InputChanged,function(input)
+		if menuOpen and drag and (input==drag.touch or input.UserInputType==Enum.UserInputType.MouseMovement) then
+			yaw=drag.yaw+(input.Position.X-drag.x)*.011/math.max(.3,scaler.Scale)
+		end
+	end)
+	connect(UIS.InputEnded,function(input)
+		if drag and (input.UserInputType==Enum.UserInputType.MouseButton1 or input==drag.touch) then drag=nil end
+	end)
+	connect(UIS.WindowFocusReleased,function() drag=nil end)
+	connect(UIS.InputBegan,function(input,eaten)
+		if not menuOpen or changing or UIS:GetFocusedTextBox() or Gui.MenuIsOpen then return end
+		local code=input.KeyCode
+		if code==Enum.KeyCode.K then setHelp(not helping)
+		elseif code==Enum.KeyCode.Left then choose(choices[(table.find(choices,selected)-2)%#choices+1])
+		elseif code==Enum.KeyCode.Right then choose(choices[table.find(choices,selected)%#choices+1])
+		elseif code==Enum.KeyCode.Return then chooseMorph(selected) end
+	end)
+	local function shutdown()
+		if not alive then return end
+		alive=false wanted=false spawnTicket+=1
+		for _,cn in handlers do cn:Disconnect() end
+		stop()
+		for _,v in viewers do
+			v.world:Destroy()
+			v.still:Destroy()
+		end
+		retired=true
+		if sculptParts then for _,p in sculptParts do p:Destroy() end end
+		dummyClosed=true
+		if dummyBase then dummyBase:Destroy() end
+		for _,p in plushParts do p:Destroy() end
+		for _,p in signalParts do p:Destroy() end
+		if prototype then prototype:Destroy() end
+		task.defer(function() if hub.Parent then hub:Destroy() end end)
+	end
+	quit.OnInvoke=shutdown
+	if typeof(script)=="Instance" then connect(script.Destroying,shutdown) end
+	connect(hub.Destroying,shutdown)
+	do
+		changing=true
+		board.Visible=false
+		local splash=rounded(rect(veil,"Loading",0,0,254,64,night,.03),10)
+		splash.AnchorPoint=v2(.5,.5) splash.Position=scale(.5,.5)
+		outline(splash,RGB(90,83,84),.21)
+		mark(splash,29,30,.81)
+		uiText(splash,"MORPH",55,8,90,25,20,heavy)
+		uiText(splash,"GUI",136,8,62,25,20,heavy,rose)
+		uiText(splash,"Загрузка моделей",55,31,158,22,13,normal,gray)
+		local pulse=bar(splash,55,57,38,2,fire,0,7)
+		local begin=os.clock()
+		while alive and not (meshReady and plushDone and shroudDone and sculptDone and springReady and willowArt.done) and os.clock()-begin<2.8 do
+			pulse.Position=off(126-99*cos((os.clock()-begin)*5),58)
+			Run.Heartbeat:Wait()
+		end
+		splash:Destroy()
+		if not alive then return end
+		board.Visible=true
+		changing=false
+	end
+	showMenu()
+	connect(Run.RenderStepped,renderGui)
+	task.spawn(function()
+		for _,i in choices do
+			task.wait(.075)
+			if not alive then return end
+			if not viewers[i] then viewers[i]=newView(i) end
+		end
+	end)
+end
+mountMenu()

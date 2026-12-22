@@ -1,0 +1,4470 @@
+
+-- Morph GUI / B / standalone LocalScript
+-- N — выбор облика. M — аватар. K — помощь. X — манекены.
+-- Все модели и визуальные копии целей создаются только на данном клиенте.
+local SETTINGS = { Sound=true, Shake=.45, Intro=true, TVDelay=8.5, LocustDelay=3.45, PracticeCount=3,
+	WillowHeight=56, HuggyHeight=28, BoiledHeight=50, DayHeight=5357.14, DaySmallHeight=180, DaySmall=false, DayMist=true }
+local catalog={
+	[1]={id="ElderMimic",title="Elder Mimic",tag="Засада",size=1.54,focus=4.51,speed=14,
+		Walk=13,Sprint=33,Crawl=21,MetalVolume=.13,RespawnEcho=7,
+		desc="Прыжок на цель и удар когтями",
+		tip="ЛКМ  Бросок и удар     F  Поза     C / Z  Низкая стойка     E / Shift  Бег\nX  Манекены     V  Лицо     T  Появление     N  Облики     M  Аватар"},
+	[2]={id="Orgonator",title="Orgonator",tag="Пронзание",size=2.65,focus=4.49,speed=9.5,
+		Walk=12.8,Sprint=31,Crawl=19,MetalVolume=.47,RespawnEcho=6,
+		desc="Выход из телевизора и атаки клинками",
+		tip="ЛКМ  Удар      ПКМ / J  Пронзить      Q  Захват      Y  Добивание      L  Бросок      R  Подцеп\nC / Z  Ползти      F  Сесть      T  Телевизор      V  Лицо      B  Разрыв      X  Манекены      M  Аватар"},
+	[5]={id="TheLocust",title="The Locust",tag="Из телевизора",size=2.35,focus=4.66,speed=10.6,
+		Walk=13.7,Sprint=34,Crawl=18,MetalVolume=.27,RespawnEcho=6,
+		desc="Захват и пронзание второй рукой",
+		tip="Q  Подъём и расправа     ЛКМ  Захват или выпад     ПКМ / J  Прижать     T  Телевизор     X  Манекены\nC  Красться     Z  Ползти     F  Сесть     E / Shift  Бег     G / H  Голос     V  Лицо     N  Облики     M  Аватар"},
+}
+local choices={2,5,1}
+local menuOpen,changing,active,selected=true,false,nil,choices[1]
+local showMenu,chooseMorph,closeMenu,buttonUnderMouse
+local spawnTicket=0
+local retainedPosition=nil
+local function getConfig(index)
+	local opts=table.clone(catalog[index])
+	for k,v in SETTINGS do opts[k]=v end
+	if index==4 then opts.Intro=false end
+	if index==5 then opts.TVDelay=SETTINGS.LocustDelay end
+	if index==7 then
+		opts.size=math.clamp(opts.DaySmall and opts.DaySmallHeight or opts.DayHeight,50,5500)/10
+		opts.speed*=opts.size
+	end
+	if index==8 then opts.size=math.clamp(opts.BoiledHeight,22,150)/10 end
+	if index==9 then
+		opts.size=math.clamp(opts.HuggyHeight,14,54)/10
+		opts.Walk=opts.size*7.9 opts.Sprint=opts.size*18.6 opts.Crawl=opts.size*3.97 opts.speed=opts.Walk
+	end
+	if index==10 then
+		opts.size=math.clamp(opts.WillowHeight,24,105)/10
+		opts.speed=4.36*opts.size opts.Walk=opts.speed opts.Sprint=opts.speed*2.35
+	end
+	return opts
+end
+local Run = game:GetService("RunService")
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local Gui = game:GetService("GuiService")
+local Starter = game:GetService("StarterGui")
+local Debris = game:GetService("Debris")
+local me = Players.LocalPlayer
+assert(Run:IsClient() and me, "Morph GUI must run in a LocalScript in StarterPlayerScripts")
+local gui = me:WaitForChild("PlayerGui")
+local V, CF, A, RGB = Vector3.new, CFrame.new, CFrame.Angles, Color3.fromRGB
+local X, Y, Z, O = Vector3.xAxis, Vector3.yAxis, Vector3.zAxis, Vector3.zero
+local sin, cos, pi, tau = math.sin, math.cos, math.pi, 2 * math.pi
+local clamp, abs, min, max = math.clamp, math.abs, math.min, math.max
+local function unit(v,alt) return v.Magnitude > 0.0001 and v.Unit or alt end
+local function plane(v,n) return v - n * v:Dot(n) end
+local function tangent(v,n)
+	local base = abs(n.Z) < .96 and -Z or Y
+	return unit(plane(v,n), plane(base,n).Unit)
+end
+local function mix(a,b,x) return a+(b-a)*x end
+local function smooth(x)
+	x = clamp(x,0,1)
+	return x*x*(3-2*x)
+end
+local function ease(t,a,b) return smooth((t-a)/(b-a)) end
+local function pulse(t,a,b,c,d) return ease(t,a,b)*(1-ease(t,c,d)) end
+local function rate(dt,k) return 1-math.exp(-dt*k) end
+local function make(class,parent,props)
+	local ob = Instance.new(class)
+	for k,v in pairs(props or {}) do ob[k]=v end
+	ob.Parent = parent
+	return ob
+end
+local function bind(context,name,key,kind)
+	local act=make("InputAction",context,{Name=name,Type=kind or Enum.InputActionType.Bool})
+	make("InputBinding",act,{KeyCode=Enum.KeyCode[key]})
+	return act
+end
+local function frame(p,f,u)
+	return CFrame.fromMatrix(p,f:Cross(u),u,-f)
+end
+local function along(a,b,normal)
+	local f = unit(b-a,-Z)
+	local up = tangent(normal or Y,f)
+	return frame((a+b)*.5,f,up), max(.012,(a-b).Magnitude)
+end
+local function segment(a,b,pole,len1,len2)
+	local delta=b-a
+	local ax=unit(delta,-Y)
+	local d=max(.05,delta.Magnitude)
+	local x=clamp((d*d+len1*len1-len2*len2)/(2*d),0,d)
+	local y=math.sqrt(max(.008,len1*len1-x*x))
+	return a+ax*x+tangent(pole,ax)*y
+end
+local black,shell,steel,edge = RGB(13,13,22),RGB(32,31,45),RGB(65,62,81),RGB(118,111,126)
+local ivory, fossil, amber, core = RGB(234,216,179),RGB(165,128,100),RGB(255,118,39),RGB(255,228,149)
+local wine,red = RGB(80,24,36),RGB(243,55,33)
+local neon,mat,metal = Enum.Material.Neon, Enum.Material.SmoothPlastic, Enum.Material.Metal
+local forms={"IvoryVeil","Hinge","Mantle","Nape","Brachium","Taper"}
+local meshIds={"85538236943646","92268210015549","126310624165411","114596178316673","112825664534953","83362216250856"}
+local sculptParts,sculptDone,retired=nil,false,false
+local fetching=false
+local faceStatus="Загрузка Elder Mimic"
+-- Optional MeshParts bundled in the place. Only geometry and surface data are reused.
+local function bundledMesh(uri,name)
+	if typeof(script)~="Instance" then return nil end
+	local folder=script:FindFirstChild("Meshes")
+	if not folder then return nil end
+	local original
+	for _,item in folder:GetDescendants() do
+		if item:IsA("MeshPart") and item.Archivable then
+			if item.MeshId==uri then
+				original=item
+				break
+			end
+			if item.Name==name then original=item end
+		end
+	end
+	if not original then return nil end
+	local copy=original:Clone()
+	if not copy then return nil end
+	for _,child in copy:GetChildren() do
+		if child:IsA("SurfaceAppearance") then child:ClearAllChildren() else child:Destroy() end
+	end
+	copy.LocalTransparencyModifier=0
+	copy.Transparency=0
+	return copy
+end
+
+local function loadFace()
+	if fetching or retired or sculptParts then return end
+	fetching=true
+	sculptDone=false
+	task.spawn(function()
+		for attempt=1,3 do
+			if retired then return end
+			faceStatus=attempt==1 and "Загрузка Elder Mimic" or ("Загрузка Elder Mimic  /  "..attempt.." из 3")
+			local loaded={}
+			local ok,why=pcall(function()
+				local service=game:GetService("AssetService")
+				local left=#meshIds
+				local issues={}
+				for i,id in meshIds do
+					task.spawn(function()
+						local built,err=pcall(function()
+							local uri="rbxassetid://"..id
+							local p=bundledMesh(uri,forms[i]) or service:CreateMeshPartAsync(Content.fromUri(uri))
+							loaded[i]=p
+							p.Name=forms[i]
+							if p.TextureID=="" and not p:FindFirstChildOfClass("SurfaceAppearance") then
+								p.TextureID="rbxassetid://78768060039083"
+							end
+							p.Anchored=true
+							p.CanCollide=false
+							p.CanTouch=false
+							p.CanQuery=false
+							p.Material=i<=2 and Enum.Material.Plastic or mat
+							p.Color=RGB(255,255,255)
+						end)
+						if not built then table.insert(issues,forms[i].." "..tostring(err)) end
+						left-=1
+					end)
+				end
+				while left>0 do Run.Heartbeat:Wait() end
+				assert(#issues==0,table.concat(issues,", "))
+				local failed={}
+				game:GetService("ContentProvider"):PreloadAsync(loaded,function(id,state)
+					if state~=Enum.AssetFetchStatus.Success then
+						table.insert(failed,id.." "..state.Name)
+					end
+				end)
+				assert(#failed==0,table.concat(failed,", "))
+			end)
+			if ok and not retired then
+				sculptParts=loaded
+				break
+			end
+			for _,p in loaded do p:Destroy() end
+			if retired then return end
+			local msg=tostring(why)
+			if attempt==3 or msg:find("403") or msg:lower():find("permission") then
+				faceStatus="Модель недоступна"
+				warn("Morph GUI / Ivory Veil: "..msg)
+				break
+			end
+			task.wait(.45*attempt)
+		end
+		fetching=false
+		sculptDone=true
+	end)
+end
+loadFace()
+local prototype
+local meshReady=false
+task.spawn(function()
+	local ok,mesh=pcall(function()
+		return game:GetService("AssetService"):CreateMeshPartAsync(Content.fromUri("rbxasset://models/MaterialManager/smooth_sphere.mesh"))
+	end)
+	if ok and mesh then
+		if retired then mesh:Destroy() else prototype=mesh end
+	end
+	meshReady=true
+end)
+local function solid(parent,name,sz,cf,color,material,kind)
+	if prototype and kind=="o" and material==Enum.Material.Concrete then
+		local m=prototype:Clone()
+		m.Name=name m.CanCollide=false m.Anchored=true m.CanQuery=false m.CanTouch=false
+		m.Color=color m.Material=name=="Tissue" and Enum.Material.Slate or sz.Y>3.7 and sz.X>2.65 and Enum.Material.Rock or Enum.Material.Slate m.Size=sz m.CFrame=cf m.Parent=parent
+		return m
+	end
+	local p=make(kind=="w" and "WedgePart" or "Part",nil,{
+		Name=name,Anchored=true,CanCollide=false,CanQuery=false,CanTouch=false,
+		Material=material or mat, Color=color, Size=sz, CFrame=cf, CastShadow=material~=neon,
+	})
+	if kind=="o" then make("SpecialMesh",p,{MeshType=Enum.MeshType.Sphere}) end
+	p.Parent=parent
+	return p
+end
+local dummyBase,dummyClosed
+local springReady=true
+task.spawn(function()
+	local desc=Instance.new("HumanoidDescription")
+	local ok,body=pcall(function()
+		return Players:CreateHumanoidModelFromDescriptionAsync(desc,Enum.HumanoidRigType.R15)
+	end)
+	desc:Destroy()
+	if ok then
+		if dummyClosed then body:Destroy() return end
+		pcall(function() game:GetService("ContentProvider"):PreloadAsync({body}) end)
+		if dummyClosed then body:Destroy() else dummyBase=body end
+	end
+end)
+local function trainee(index,ground,dir)
+	local m=dummyBase and dummyBase:Clone() or Instance.new("Model")
+	local skin=({RGB(255,208,131),RGB(197,136,92),RGB(237,172,124)})[index]
+	local coat=({RGB(31,94,152),RGB(155,57,38),RGB(64,101,82)})[index]
+	local denim=RGB(42,49,66)
+	local rubber=RGB(27,25,30)
+	local trim=({RGB(242,183,55),RGB(238,232,218),RGB(174,209,187)})[index]
+	local function join(base,n,sz,cf,col,shape,material)
+		local ob=solid(m,n,sz,base.CFrame*cf,col,material or mat,shape)
+		ob.Massless=true ob.Anchored=false
+		make("Weld",ob,{Part0=base,Part1=ob,C0=cf})
+		return ob
+	end
+	local root=m:FindFirstChild("HumanoidRootPart")
+	if not root then
+		-- Full set of articulated limbs while the avatar service is offline.
+		root=solid(m,"HumanoidRootPart",V(2,2,1),CF(),black)
+		root.Transparency=1
+		local function limb(p,n,sz,offset,j,joint)
+			local part=solid(m,n,sz,p.CFrame*CF(offset),coat)
+			part.Anchored=false
+			make("Motor6D",p,{Name=j,Part0=p,Part1=part,C0=CF(joint),C1=CF(joint-offset)})
+			return part
+		end
+		local lo=limb(root,"LowerTorso",V(1.94,.48,.95),V(0,-.726,0),"Root",O)
+		local body=limb(lo,"UpperTorso",V(1.96,1.52,1),V(0,1,0),"Waist",Y*.24)
+		local h=limb(body,"Head",V(1.26,1.15,1.19),V(0,1.33,0),"Neck",Y*.75)
+		make("SpecialMesh",h,{MeshType=Enum.MeshType.Head,Scale=V(1,1,1)})
+		for _,s in ipairs({-1,1}) do
+			local id=s==1 and "Right" or "Left"
+			local arm=limb(body,id.."UpperArm",V(.86,1,.91),V(1.44*s,.245,0),id.."Shoulder",V(s,.6,0))
+			local fore=limb(arm,id.."LowerArm",V(.81,.8,.86),-Y*.916,id.."Elbow",-Y*.5)
+			limb(fore,id.."Hand",V(.78,.365,.81),-Y*.595,id.."Wrist",-Y*.4)
+			local thigh=limb(lo,id.."UpperLeg",V(.94,1,.94),V(.5*s,-.744,0),id.."Hip",V(.5*s,-.23,0))
+			local shin=limb(thigh,id.."LowerLeg",V(.91,.826,.914),-Y*.92,id.."Knee",-Y*.5)
+			limb(shin,id.."Foot",V(.94,.343,1.13),V(0,-.574,-.082),id.."Ankle",-Y*.4)
+		end
+		m.PrimaryPart=root
+	end
+	local hum=m:FindFirstChildOfClass("Humanoid")
+	if hum then hum.AutomaticScalingEnabled=false hum.DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None hum.AutoRotate=false hum.EvaluateStateMachine=false end
+	local joints={}
+	for _,p in m:GetDescendants() do
+		if p:IsA("BasePart") then
+			p.Anchored=p==root p.CanCollide=false p.CanTouch=false p.CanQuery=false
+			local name=p.Name
+			p.Color=(name=="Head" or name:find("Hand")) and skin or name:find("Foot") and rubber
+				or (name=="LowerTorso" or name:find("Leg")) and denim or coat
+		elseif p:IsA("Motor6D") or p:IsA("AnimationConstraint") then joints[p.Name]=p
+		elseif p:IsA("LuaSourceContainer") then p:Destroy() end
+	end
+	local head,body=m.Head,m.UpperTorso
+	-- Dynamic heads lose the avatar tint outside a Humanoid. Keep the same face when picked up.
+	if head:IsA("MeshPart") then head.TextureID="" end
+	for _,p in head:GetChildren() do if p:IsA("Decal") or p:IsA("SurfaceAppearance") then p:Destroy() end end
+	local zFace=-head.Size.Z*.48
+	for _,s in ipairs({-1,1}) do
+		local x=s*.155
+		join(head,"Eye",V(.089,.152,.055),CF(x,.051,zFace),black,"o")
+		join(head,"Brow",V(.174,.04,.055),CF(x,.193,zFace+.013)*A(0,-.211*s,-s*(.17+.061*index)),rubber,"o")
+	end
+	join(head,"Mouth",index==1 and V(.197,.145,.084) or V(.296,.064,.071),CF(0,-.195,zFace-.014)*A(0,0,.14*(index-2)),black,"o")
+	local top=head.Size.Y*.375
+	local brim=CF(0,top,0)*A(.055,index==2 and pi or -.135,0)
+	join(head,"Crown",V(1.35,.61,1.34),brim*CF(0,.1,0),coat,"o")
+	join(head,"Band",V(1.375,.199,1.37),brim,denim,"o")
+	join(head,"Visor",V(1.34,.099,1.09),brim*CF(0,0,-.49),coat,"o")
+	join(head,"Pin",V(.19,.168,.034),brim*CF(0,.118,-.655),trim,"o")
+	local z=-body.Size.Z*.51
+	join(body,"Zip",V(.046,1.43,.038),CF(0,0,z),rubber)
+	join(body,"Vest",V(1.89,.154,.067),CF(0,-.225,z),trim)
+	join(body,"Pocket",V(.49,.414,.085),CF(-.532,.222,z),coat:Lerp(denim,.24))
+	join(body,"Badge",V(.32,.08,.096),CF(-.532,.269,z-.013),trim)
+	join(m.LowerTorso,"Buckle",V(.43,.215,.081),CF(0,0,-.5),edge,nil,metal)
+	for _,s in ipairs({"Left","Right"}) do
+		local arm=m[s.."LowerArm"]
+		join(arm,s.."Cuff",V(arm.Size.X+.019,.12,arm.Size.Z+.015),CF(0,-.215,0),trim)
+		local foot=m[s.."Foot"]
+		local hand=m[s.."Hand"]
+		local sign=s=="Left" and -1 or 1
+		join(hand,s.."HandPalm",V(hand.Size.X*.97,.435,.952),CF(0,-.117,-.038),skin)
+		join(hand,s.."HandThumb",V(.235,.337,.313),CF(-.385*sign,-.093,-.479),skin,"o")
+		join(foot,s.."FootBoot",V(foot.Size.X+.025,.403,foot.Size.Z+.242),CF(0,.072,-.113),rubber)
+		join(foot,s.."Sole",V(foot.Size.X+.048,.101,foot.Size.Z+.294),CF(0,-.151,-.128),edge)
+	end
+	local foot=m.LeftFoot
+	local altitude=hum and hum.HipHeight+root.Size.Y*.5+.047 or 3.23
+	m:PivotTo(frame(ground+Y*altitude,-dir,Y)*root.CFrame:ToObjectSpace(m:GetPivot()))
+	return m,root,joints
+end
+-- Day 17. Pose coordinates are in tenths of standing height, forward is -Z.
+local shroudBase,shroudDone,signalParts=false,true,{}
+local plushReady,plushDone,plushParts=false,true,{}
+local willowArt={ready=false,done=true}
+local function makeRig(kind,model,world,env)
+	local map,fx,feet=env.map,env.fx or {},env.feet or {}
+	local cast=env.cast or function() return nil end
+	local footfall=env.footfall or function() end
+	local effect,stain=env.effect,env.stain
+	local drip={[-1]=0,[1]=0}
+	local rand=env.rand or function(l,h) return (l+h)*.5 end
+	local size,basis,pos,velocity=1,CF(),O,O
+	local pace,stance,prone,rest,clock,ph,voxEnd,wetEnd=0,0,0,0,0,0,0,-1
+	local act,tvIn,crouch,air
+	local tint=RGB(101,9,16)
+	local locks={}
+	local pose
+	local parts,poses,blades={},{},{}
+	local count=0
+	local skin,tar,vein,crease=RGB(27,25,30),RGB(20,19,23),RGB(35,32,38),RGB(10,9,14)
+	local faceTarget=V(0,9,0)
+	local rigSize,rigCF=size,basis
+	local function piece(n,sz,cf,col,m,k)
+		count+=1
+		local item=parts[count]
+		cf=rigCF*(cf.Rotation+cf.Position*rigSize)
+		sz*=rigSize
+		if not item then
+			item=solid(model,n,sz,cf,col,m or Enum.Material.Plastic,k)
+			item.TopSurface=Enum.SurfaceType.Smooth
+			item.BottomSurface=Enum.SurfaceType.Smooth
+			if k=="c" then item.Shape=Enum.PartType.Cylinder end
+			parts[count]=item
+		else
+			if (item.Size-sz).Magnitude>.002 then item.Size=sz end
+			if item.Color~=col then item.Color=col end
+		end
+		poses[count]=cf
+		return item
+	end
+	local function oval(c,s,col,m)
+		return piece("Tissue",s,c,col,m,"o")
+	end
+	local function rod(a,b,w,h,col)
+		local cf,len=along(a,b,Y)
+		return oval(cf,V(w,h,len*1.1),col)
+	end
+	local function wire(a,b,w,col)
+		local cf,len=along(a,b,Y)
+		return piece("Filament",V(len+.36*w,w,w),cf*A(0,pi/2,0),col,mat,"c")
+	end
+	local function needle(a,b,w,col,stained)
+		local p,q,r=a:Lerp(b,.31),a:Lerp(b,.59),a:Lerp(b,.81)
+		rod(a,a:Lerp(b,.61),w*1.18,w*1.2,col)
+		wire(a,p,w,col)
+		wire(p,q,w*.79,col)
+		local wet=stained and ease(wetEnd-clock,0,2.1) or 0
+		wire(q,r,w*.546,col:Lerp(RGB(83,8,12),wet*.92))
+		return wire(r,b,w*.302,col:Lerp(RGB(143,7,10),wet))
+	end
+	local function trail(hand,id,active)
+		local tr=blades[id]
+		if not tr then
+			local a0=make("Attachment",hand,{})
+			local a1=make("Attachment",hand,{})
+			tr=make("Trail",hand,{Attachment0=a0,Attachment1=a1,Enabled=false,Lifetime=.13,LightEmission=.17,
+				FaceCamera=true,MinLength=.06,Color=ColorSequence.new(RGB(160,139,145),RGB(76,11,22)),Transparency=NumberSequence.new(.35,1)})
+			blades[id]=tr
+		end
+		tr.Attachment0.Position=X*hand.Size.X*.41
+		tr.Attachment1.Position=-X*hand.Size.X*.49
+		tr.Enabled=active
+	end
+	local function plant(i,at,cycle,span,step,dt)
+		local aim=basis*(at*size)
+		local n=basis.UpVector
+		local function findFloor(q)
+			local f=cast(q+n*size*1.1,-n*2.35*size)
+			return f and f.Position+n*.045 or q
+		end
+		local st=feet[i]
+		if not st then
+			st={p=findFloor(aim)}
+			feet[i]=st
+		end
+		local swingLength=i==1 and .399 or i==2 and .456 or .431
+		local t=(cycle%tau)/(tau*swingLength)
+		if air then
+			st.p=st.p:Lerp(aim+n*size*.61+basis.LookVector*(i%2==0 and 1 or -1)*size,rate(dt,13))
+			st.from=nil st.to=nil
+		elseif pace>.14 and t<1 then
+			st.from=st.from or st.p
+			local ahead=(1-t)*tau*swingLength/(crouch and .985 or 1.055)+span
+			local direction=unit(plane(velocity,n),O)
+			local dest=findFloor(aim+direction*size*ahead*min(1,pace*1.67))
+			st.to=st.to and st.to:Lerp(dest,rate(dt,23)) or dest
+			local dragging=i==2
+			local lift=pulse(t,dragging and .22 or .03,.48,.665,1)
+			local stride=ease(t,dragging and .125 or .035,.946)
+			local raise=lift*step*(dragging and .82 or 1.39)
+			local hook=(i%2==0 and 1 or -1)*(.51*lift-.29*sin(t*pi*2))
+			st.p=st.from:Lerp(st.to,stride)+(n*raise+basis.RightVector*hook)*size*pace
+		else
+			if st.from then
+				if pace>.14 then st.p=st.to end
+				st.from=nil st.to=nil
+				if pace>.4 and (i<=2 or stance>.6) and not tvIn then
+					footfall(i)
+					if clock<wetEnd then stain(cast(st.p+Y*.43,-Y*1.6),rand(.27,.58),clock) end
+				end
+			end
+			if (st.p-aim).Magnitude>size*2.08 or pace<=.14 then
+				st.p=st.p:Lerp(findFloor(aim),rate(dt,15))
+			end
+		end
+		if (st.p-aim).Magnitude>size*3.2 then st.p=aim end
+		return basis:PointToObjectSpace(st.p)/size
+	end
+	if kind==1 then
+		local hide,charcoal=RGB(20,21,28),RGB(27,27,34)
+		local function flesh(c,sz,col)
+			return oval(c,sz,col,Enum.Material.Concrete)
+		end
+		local function tendon(a,b,d,col)
+			local axis,l=along(a,b,Y)
+			return flesh(axis,V(d,d*.9,l*1.1),col)
+		end
+		local sculpt=sculptParts
+		local function placeShell(index,c,sz)
+			count+=1
+			local cf=rigCF*(c.Rotation+c.Position*rigSize)
+			local part=parts[count]
+			if not part then
+				part=sculpt[index]:Clone()
+				part.CFrame=cf
+				part.Size=sz*rigSize
+				parts[count]=part
+				part.Parent=model
+			elseif (part.Size-sz*rigSize).Magnitude>.002 then
+				part.Size=sz*rigSize
+			end
+			poses[count]=cf
+		end
+		local function skull(h,jaw)
+			faceTarget=h*V(0,-.076,-.39)
+			local hinge=h*CF(0,-.292,-.316)*A(-.331*(jaw-.18),0,0)*CF(0,.292,.316)
+			placeShell(1,h*CF(0,.17058,.018494)*A(0,pi,0),V(1.485,1.657,1.705))
+			placeShell(2,hinge*CF(0,-.445831,-.272561)*A(0,pi,0),V(1.216, .952,1.091613))
+		end
+		local function talons(wrist,f,up,s,curl,spread,wet)
+			local palm=frame(wrist,unit(f,-Y),tangent(up,unit(f,-Y)))
+			flesh(palm*CF(0,0,-.266),V(.519,.27,.754),charcoal)
+			local stainColor=hide:Lerp(RGB(105,12,17),wet)
+			for j=1,5 do
+				local thumb=j==1
+				local k=(j-3.5)*s
+				local reach=({.763,1.109,1.367,1.27,.915})[j]
+				local x=thumb and -s*.226 or k*.141
+				local a=palm*V(x,0,thumb and -.202 or -.541+.028*abs(k))
+				local skew=thumb and -s*.73 or k*(.135+.184*spread)
+				local base=palm*CF(palm:PointToObjectSpace(a))*A(-.085-.53*curl,-skew,0)
+				local b=base*V(0,0,-reach*.485)
+				local mid=base*CF(0,0,-reach*.485)*A(-.269-curl*.96,skew*.33,0)
+				local c=mid*V(0,0,-reach*.34)
+				local tip=mid*CF(0,0,-reach*.34)*A(-.35-.57*curl,skew*.52,0)
+				local d=tip*V(0,0,-reach*.295)
+				tendon(wrist+palm.RightVector*x*.163,a,.12,hide)
+				wire(a,b,.088,hide) tendon(a,b,.102,charcoal)
+				oval(CF(b),V(.106,.122,.103),charcoal)
+				wire(b,c,.065,stainColor)
+				wire(c,c:Lerp(d,.66),.044,stainColor)
+				wire(c:Lerp(d,.62),d,.018,stainColor)
+				if j==3 then trail(parts[count],s,s==1 and act and act.t>2.692 and act.t<3.241) end
+			end
+		end
+		local function torso(t)
+			placeShell(3,t*CF(.010112,1.3955,.031709)*A(0,pi,0),V(2.762248,3.631,1.88929))
+		end
+		local function section(index,a,b,width,hint)
+			local d=b-a
+			local axis=unit(d,Y)
+			local x=tangent(hint or X,axis)
+			local base=CFrame.fromMatrix(a,x,axis,x:Cross(axis))
+			local len=max(.062,d.Magnitude)
+			local span=index==4 and 1.203 or index==5 and 1.173 or 1.14
+			local depth=index==4 and 1.0955 or index==5 and .984 or 1.044
+			local z=index==4 and .003 or index==5 and -.027 or .018
+			placeShell(index,base*CF(0,len*(index==6 and .487 or .4895),width*z)*A(0,pi,0),V(width,len*span,width*depth))
+		end
+		pose=function(dt)
+			count=0 rigSize=size rigCF=basis
+			local t=act and act.t or -1
+			local missed=act and not act.prey and t>=.16
+			local wind=pulse(t,0,.042,.049,.137)
+			local flight=pulse(t,.036,.227,.403,.795)
+			local pin=pulse(t,.444,.826,missed and .924 or 3.973,missed and 1.376 or 5.51)
+			local hold=act and act.prey and pulse(t,.105,.171,4.034,4.388) or 0
+			local cock=pulse(t,1.303,1.941,2.38,2.745)
+			local armUp=pulse(t,2.251,2.642,2.698,2.974)
+			local slam=pulse(t,2.694,2.968,3.027,3.266)
+			local rip=pulse(t,3.006,3.324,3.825,4.424)
+			local intro=tvIn and (1-ease(clock-tvIn.start,.344,1.55)) or 0
+			local crouched=math.max(stance,rest,intro)*(1-flight)
+			local low=math.max(crouched,pin,wind*.379)
+			local step=sin(ph)*pace
+			local breath=sin(clock*1.954)
+			local recover=pulse(t,3.804,4.405,4.617,5.483)
+			local twitch=not act and pulse(clock%6.61,2.52,2.713,2.794,3.7) or 0
+			local impactDip=pulse(t,.643,.812,.84,1.138)
+			local turn=pulse(t,3.196,3.518,4.828,5.446)
+			local glance=act and act.glance or -.81
+			local hip=V(-.132*step,.039*breath+5.537-.24*pace-.278*pace*cos(ph*2),0)
+			hip=hip:Lerp(V(-.087+.203*step,2.497+.21*abs(step),.526),low)
+			local arc=act and 2.66*act.lift*(1-ease(t,.32,.771))*ease(t,.033,.315) or 0
+			hip+=V(.091*flight+.13*armUp,arc-.536*impactDip-.292*slam+.273*recover,-.37*flight-.343*pin+.565*recover)
+			local pitch=-.393-.245*pace-.48*low-.579*flight-.256*slam+.261*armUp+.117*rip-.116*impactDip
+			local trunk=CF(hip)*A(0,.141*step-.181*low-.3*armUp-.154*cock+.267*slam,0)*A(pitch,0,.026*breath+.061*step+.264*low+.196*armUp-.284*slam)
+			torso(trunk)
+			local neck=trunk*V(0,2.493,-.036)
+			local pivot=neck+V(.086*sin(clock*.833),.653+.081*breath-.217*low-.19*slam,-1.304-.17*pace)
+			local h=CF(pivot)*A(-.044+.046*breath-.42*intro-.65*pin+.495*turn-.29*slam+.134*flight,
+				.13*sin(clock*.773)+.185*twitch-.126*low+glance*turn,.069*sin(clock*1.292)+.169*twitch+.22*low-.349*turn)
+			section(4,trunk*V(0,2.528,.014),h*V(0,-.072,.41),.997,trunk.RightVector)
+			local gape=.18+.081*breath+.18*twitch+.48*flight+.42*armUp+.724*rip+.073*sin(t*34)*rip
+			local wet=ease(wetEnd-clock,0,2)
+			local mark=act and basis:PointToObjectSpace(act.grip.Position)/size or O
+			for i,s in ipairs({1,-1}) do
+				local cycle=ph+(i==2 and pi or 0)
+				local stride=sin(cycle)*pace
+				local root=hip+V(.465*s,.066,.123*step*s)
+				local foot=plant(i,V(s*(1.34-.747*pace),0,.41*s),cycle,1.42,.728,dt)+Y*.28
+				local front=V(1.69,.303,-1.773)
+				local back=V(-1.51,.307,3.416)
+				local reach=s==1 and front or back
+				if low>.01 then
+					local hitGround=cast(basis*(reach*size)+Y*1.63*size,-Y*3.2*size)
+					if hitGround then reach+=Y*((hitGround.Position.Y-pos.Y)/size) end
+				end
+				foot=foot:Lerp(reach,low*(1-.977*pace))
+				foot=foot:Lerp(V(s*1.093,.372+max(0,stride)*1.562,stride*2.821+.25),low*pace)
+				foot=foot:Lerp(V(s*1.053,3.276+arc*.79-1.837*ease(t,.338,.691),s==1 and 3.904 or .73-1.54*ease(t,.353,.651)),flight)
+				if s==1 then foot=foot:Lerp(V(1.472,.275,3.228),recover) end
+				local knee=segment(root,foot,V(.455*s,0,-1),2.938,2.765)
+				knee=knee:Lerp(s==1 and V(1.844,3.243,-1.482) or V(-1.536,.281,1.252),low*(1-pace)*(1-flight))
+				knee=knee:Lerp(V(1.238*s,4.526+arc*.599,s==1 and 1.722 or -2.046),flight)
+				knee=knee:Lerp(V(s*1.438,1.82-1.496*s,-s*.241),recover)
+				section(5,root,knee,.808)
+				flesh(CF(knee),V(.493,.537,.501),charcoal)
+				section(6,knee,foot,.607)
+				local f=CF(foot)*A(-.227*pace-.634*flight-(s==-1 and .74 or 0)*low,-s*.14,.028*s)
+				flesh(f*CF(0,.028,-.227)*A(-.27,0,0),V(.539,.513,1.082),hide)
+				for j=0,4 do
+					local x=(j-2)*.123*s
+					local q=f*V(x,-.157,-.796+.028*j)
+					tendon(f*V(x*.49,.04,-.22),q,.151,hide)
+					local tip=f*V(x*1.37,-.208,-1.253+j*.096)
+					wire(q,tip,.093-.006*j,charcoal)
+					wire(tip,tip-f.ZVector*.124-Y*.046,.048,RGB(82,71,75))
+				end
+				local shldr=trunk*V(1.132*s,2.592,.048)
+				local wrist=shldr+V(s*(1.09+.13*breath),-4.361+.611*pace,-.742-stride*2.218)
+				local elbow=segment(shldr,wrist,V(s*.882,.162,1),2.192,2.617)
+				local fwd=V(-s*.073,-1,-.078)
+				local normal=unit(X*s+Z*.82,X*s)
+				local curl=.107+.066*sin(clock*2.71+s)
+				local spread=.714
+				local side=s==1
+				local supported=side and V(3.202,2.645,-1.708) or V(-2.362,.126,-2.682)
+				if not side and low>.01 and not act then
+					local hitGround=cast(basis*(supported*size)+Y*2.15*size,-Y*4.2*size)
+					if hitGround then supported+=Y*((hitGround.Position.Y-pos.Y)/size) end
+				end
+				local crawlHand=V(2.567*s,.21+1.822*max(0,-stride),-2.44-2.694*stride)
+				wrist=wrist:Lerp(supported:Lerp(crawlHand,pace),low)
+				elbow=elbow:Lerp(side and V(2.941,5.336,-.382) or V(-2.297,2.174,-1.215),low)
+				elbow=elbow:Lerp(segment(shldr,wrist,V(s,.521,.836),2.264,2.645),low*pace)
+				local down=low*(side and pace or 1)
+				fwd=fwd:Lerp(V(s*.669,-.013,-1),down)
+				normal=normal:Lerp(Y,down)
+				spread+=.639*low curl*=1-.946*down
+				wrist=wrist:Lerp(side and V(1.558,4.23+arc*.87,1.141) or V(-.293,6.595+arc*.82,-5.206),flight)
+				elbow=elbow:Lerp(side and V(2.145,6.328+arc*.888,.92) or V(-1.641,6.422+arc*.757,-3.527),flight)
+				fwd=fwd:Lerp(V(.293*s,-.284,-1),flight)
+				if act then
+					if not side then
+						local lead=pulse(t,.019,.115,.132,.308)
+						local pull=mark+V(-.067,.452+.167*pin,.372)
+						local delta=pull-shldr
+						if delta.Magnitude>5.066 then pull=shldr+delta.Unit*5.066 end
+						local bindArm=max(lead,hold)
+						wrist=wrist:Lerp(pull,bindArm)
+						elbow=elbow:Lerp(segment(shldr,wrist,V(-.84,-.47,.73),2.216,2.763),bindArm)
+						fwd=fwd:Lerp(V(.083,-.264+.178*pin,-1),bindArm)
+						normal=normal:Lerp(Y,bindArm)
+						curl=mix(curl,.514-.41*pin,bindArm)
+						spread=mix(spread,1.068,bindArm)
+					else
+						local at=mark+V(.195,.625,.405)
+						local raised=V(2.46,7.32,1.58)
+						local clench=pulse(t,1.98,2.269,2.43,2.676)
+						local loadBack=pulse(t,.494,.806,1.48,1.953)
+						local restHand=V(2.536,1.362,-.56)
+						local pullBack=V(2.724,2.51,1.92):Lerp(V(2.28,3.465,.513),clench)
+						wrist=wrist:Lerp(restHand,loadBack):Lerp(pullBack,cock)
+						wrist=wrist:Lerp(raised,armUp)
+						local drop=ease(t,2.694,2.968)
+						if t>=2.694 and t<=3.027 then
+							wrist=raised:Lerp(at,drop)+V(1.05,1.31,-2.61)*sin(pi*drop)
+						elseif t>3.027 then wrist=wrist:Lerp(at,slam) end
+						wrist=wrist:Lerp(h*V(.46,-1.23,-.074),rip)
+						local amount=max(loadBack,cock,armUp,slam,rip)
+						local pole=V(.74,.749,1.187):Lerp(V(.88,-1,.3),rip)
+						elbow=elbow:Lerp(segment(shldr,wrist,pole,2.19,2.77),amount)
+						fwd=fwd:Lerp(V(-.17,-1,.153),cock):Lerp(V(.374,.452,.916),armUp)
+						fwd=fwd:Lerp(V(.11,-.227,-1),slam):Lerp(V(-.514,.66,-.547),rip)
+						normal=normal:Lerp(Y,slam)
+						curl+=.64*clench+.862*rip
+						spread+=.29*armUp
+					end
+					wrist=wrist:Lerp(V(1.43*s,1.07,-1.456),recover)
+					elbow=elbow:Lerp(shldr:Lerp(wrist,.46)+V(.412*s,.075,.51),recover)
+				end
+				section(5,shldr,elbow,.692,trunk.RightVector)
+				flesh(CF(elbow),V(.417,.417,.417),charcoal)
+				section(6,elbow,wrist,.485)
+				talons(wrist,fwd,normal,s,curl,spread,wet)
+			end
+			skull(h,gape)
+			world:BulkMoveTo(parts,poses,Enum.BulkMoveMode.FireCFrameChanged)
+		end
+	elseif kind==2 or kind==5 then
+		local pale=kind==5
+		local bone,rosewood,umber,blush=RGB(221,196,185),RGB(116,66,59),RGB(60,37,39),RGB(179,125,110)
+		local clay=Enum.Material.Concrete
+		local function porcelain(h,open)
+			for s=-1,1,2 do
+				oval(h*CF(.306*s,.026,-.197)*A(-.03,.12*s,-.41*s),V(.223,.517,.312),tar)
+				rod(h*V(.302*s,-.017,-.269),h*V(.077*s,-.452,-.307),.177,.179,RGB(34,24,28))
+			end
+			oval(h*CF(0,-.196,.006),V(.689,.779,.723),tar)
+			oval(h*CF(0,.177,-.191)*A(-.116,0,.045),V(.793,.387,.515),tar)
+			local f=h*CF(0,-.142-.007*open,-.426)*A(-.06-.065*open,.014,-.013)*A(0,pi,0)
+			count+=1
+			local mask=parts[count]
+			if not mask then
+				mask=Instance.new("Part")
+				mask.Name="PaleVisage"
+				mask.Anchored=true mask.CanQuery=false mask.CanCollide=false mask.CanTouch=false
+				mask.Size=V(.25,.25,.25)
+				mask.Color=RGB(255,255,255)
+				make("SpecialMesh",mask,{MeshType=Enum.MeshType.FileMesh,
+					MeshId="rbxassetid://122171979178266",TextureId="rbxassetid://120726745197645"})
+				parts[count]=mask
+				mask.Parent=model
+			end
+			local mesh=mask:FindFirstChildOfClass("SpecialMesh")
+			if mesh then mesh.Scale=V(.984,.995+.038*open,.957)*(rigSize/.28) end
+			poses[count]=rigCF*(f.Rotation+f.Position*rigSize)
+		end
+		local function thorax(hip,c,h)
+			local bottom,top=hip.Position,c.Position
+			local spine=unit(top-bottom,Y)
+			local right=tangent(c.RightVector,spine)
+			local back=right:Cross(spine)
+			local hide=RGB(33,24,28)
+			local oxide=RGB(83,51,48)
+			local rim=RGB(136,91,82)
+			oval(hip*CF(0,-.038,0),V(1.091,.555,.68),tar,clay)
+			wire(bottom,top,.432,tar)
+			rod(bottom,top,.495,.483,skin)
+			for k=1,6 do
+				local u=.311+.049*k
+				local w=.576+.034*k
+				local joint=CFrame.fromMatrix(bottom:Lerp(top,u),right,spine)
+				oval(joint,V(w,.178,.887*w),k%3==0 and oxide or hide,clay)
+				oval(joint*CF(0,.044,0),V(w+.011,.042,.902*w),k%2==0 and umber or RGB(77,47,45))
+			end
+			for s=-1,1,2 do
+				rod(hip*V(.051*s,.237,0),hip*V(.441*s,-.257,0),.439,.507,skin)
+				local point=hip*V(.548*s,.397,-.04)
+				rod(hip*V(.316*s,-.219,0),point,.273,.246,tar)
+				rod(hip*V(.056*s,.17,-.193),hip*V(.543*s,.35,-.056),.147,.15,skin)
+				local knot=bottom:Lerp(top,.313)+right*s*(.328-s*.043)+back*.04
+				wire(knot,hip*V(.36*s,.005,-.054),.036,tar)
+				wire(knot,c*V(.24*s,-.61,.034),.043,tar)
+				rod(knot,hip*V(.326*s,.006,.173),.035,.037,vein)
+			end
+			oval(c*CF(0,-.306,0),V(1.014,1.203,.8),hide,clay)
+			oval(c*CF(0,-.004,0),V(1.441,1.232,1.052),oxide,clay)
+			oval(c*CF(0,.069,.077),V(1.362,1.085,.942),rim,clay)
+			oval(c*CF(0,.352,.007),V(1.213,.487,.782),umber,clay)
+			oval(c*CF(0,-.015,-.286),V(1.098,.962,.491),rim,clay)
+			for s=-1,1,2 do
+				local plate=c*CF(.231*s,-.04,-.383)*A(-.012,-.282*s,-.073*s)
+				oval(plate,V(.628,.884,.352),RGB(178,132,123),clay)
+				oval(plate*CF(-.005*s,-.062,-.037),V(.542,.766,.333),RGB(218,184,177),clay)
+				rod(plate*V(-.163*s,.229,-.11),plate*V(-.127*s,-.174,-.169),.042,.035,RGB(183,139,133))
+				rod(c*V(.008*s,.147,-.501),c*V(.561*s,.342,-.257),.134,.107,umber)
+				rod(c*V(.052*s,.309,-.313),c*V(.61*s,.293,-.091),.126,.097,oxide)
+				oval(c*CF(.603*s,.064,-.037)*A(.16,0,-.31*s),V(.293,.55,.497),hide,clay)
+				for k=1,4 do
+					local y=.115-k*.116
+					local x=.037*k
+					local z=-.196+.53*(y+.107)^2
+					rod(plate*V(-.148*s,y,z),plate*V((.207-x*.34)*s,y+.062,z+.026),.043,.052,RGB(218,184,176))
+					rod(c*V((.65-x)*s,y-.042,-.13),c*V((.529-x*1.54)*s,y-.246,-.275),.071,.068,blush)
+				end
+				oval(plate*CF(.044*s,.054,-.191),V(.046,.068,.025),rim)
+				rod(plate*V(.04*s,.094,-.158),plate*V(.077*s,.219,-.111),.023,.018,rosewood)
+				rod(c*V(.133*s,.482,.238),c*V(.668*s,.146,.204),.142,.154,umber)
+				rod(c*V(.555*s,.166,.312),c*V(.16*s,-.277,.418),.106,.084,oxide)
+			end
+			oval(c*CF(0,.041,.33)*A(-.172,0,0),V(1.295,.854,.493),RGB(165,118,112),clay)
+			oval(c*CF(0,-.179,.369)*A(-.25,0,0),V(1.067,.551,.372),RGB(187,143,135),clay)
+			for s=-1,1,2 do
+				local scapula=c*CF(.301*s,.101,.409)*A(.084,s*.355,-s*.286)
+				oval(scapula,V(.621,.668,.259),RGB(163,117,111),clay)
+				rod(c*V(.144*s,.223,.563),c*V(.586*s,.191,.396),.08,.069,RGB(134,93,90))
+				rod(c*V(.091*s,.31,.567),c*V(.068*s,-.289,.516),.053,.052,RGB(159,112,105))
+				rod(c*V(.532*s,.072,.44),c*V(.285*s,-.301,.482),.063,.064,RGB(180,137,129))
+			end
+			rod(c*V(0,.333,-.48),c*V(0,-.383,-.507),.055,.132,oxide)
+			local n,m=c*V(0,.41,.018),h*V(0,-.259,.069)
+			wire(n,m,.394,tar)
+			rod(c*V(0,.227,.019),m,.439,.457,skin)
+			rod(c*V(0,.32,0),n:Lerp(m,.174),.58,.534,oxide)
+			local cf=along(n,m,Y)
+			oval(cf.Rotation+n:Lerp(m,.156),V(.532,.497,.104),blush)
+			for s=-1,1,2 do
+				rod(n+c.RightVector*(s*.191),h*V(.149*s,-.28,.173),.079,.088,vein)
+			end
+		end
+		local function band(a,b,u,w,r,color)
+			local cf=along(a,b,Y)
+			oval(cf.Rotation+a:Lerp(b,u),V(w,w,r),color,clay)
+		end
+		local function sinew(a,b,w,isLeg)
+			local joint=isLeg and .292 or .149
+			wire(a,b,w*.609,umber)
+			rod(a,a:Lerp(b,joint+.107),w*1.101,w*1.09,isLeg and tar or umber)
+			rod(a:Lerp(b,joint-.05),b,w*.99,w*.99,rosewood)
+			rod(a:Lerp(b,joint+.082),a:Lerp(b,.94),w*1.029,w*1.032,isLeg and RGB(165,106,94) or RGB(194,145,131))
+			rod(a:Lerp(b,joint+.124),a:Lerp(b,.84),w*1.036,w*1.031,isLeg and RGB(218,172,160) or RGB(230,204,202))
+			local spacing=isLeg and .038 or .035
+			for j=0,4 do
+				band(a,b,joint+spacing*j,w*(1.16-.036*j),w*.397,j%2==0 and rosewood or RGB(183,125,106))
+			end
+			for j=0,4 do
+				band(a,b,.981-spacing*j,w*(.71+.065*j),w*.434,j%2==0 and umber or blush)
+			end
+			band(a,b,1,w*.842,w*1.081,tar)
+		end
+		local function shin(a,b,w)
+			local root=a:Lerp(b,.55)
+			wire(a,root,w*.701,rosewood)
+			rod(a,root,w*.993,w*.993,RGB(161,99,87))
+			rod(a:Lerp(root,.222),root,w*1.048,w*1.048,RGB(193,137,123))
+			for j=1,4 do band(a,root,j*.067,w*(.89+.027*j),w*.561,j%2==0 and umber or rosewood) end
+			band(a,root,.915,w*.91,w*.62,umber)
+			band(a,root,.986,w*.71,w*.443,rosewood)
+			needle(root,b,w*.574,tar,true)
+		end
+		local function forearm(a,b,tip,s)
+			wire(a,b,.112,umber)
+			rod(a,b,.128,.123,rosewood)
+			rod(a:Lerp(b,.148),b,.147,.147,RGB(200,143,135))
+			for j=1,4 do band(a,b,j*.057,.159-.005*j,.078,j%2==0 and blush or rosewood) end
+			band(a,b,.921,.146,.111,rosewood)
+			band(a,b,1,.136,.171,tar)
+			local ax=unit(tip-b,-Y)
+			local barb=tangent(X*s,ax)
+			rod(b+ax*.213,b+barb*.149-ax*.076,.041,.036,tar)
+			return needle(b,tip,.097,tar,true)
+		end
+		local runMix,bank=0,0
+		local function claw(i,s,cycle,arm,low,flat,dt)
+			local stride=mix(5.62,4.79,flat)
+			local at=arm and V(s*mix(1.28,2.52,flat),0,mix(-2.94,-4.34,flat))
+				or V(s*mix(1.708,1.52,flat),0,mix(.614,4.23,flat))
+			local slot=20+i+(arm and 2 or 0)
+			local ctr=basis*(at*size)
+			local front=basis.LookVector
+			local function surface(q)
+				local f=cast(q+Y*(1.59*size),-Y*(3.52*size))
+				return f and f.Position+Y*.018 or q+Y*.018
+			end
+			local phaseAt=(cycle/tau+(arm and .527 or 0)+.039*s)%1
+			local load=arm and .594 or .626
+			local swing=(phaseAt-load)/(1-load)
+			local lift,coil=0,0
+			local goal=surface(ctr)
+			local st=feet[slot]
+			if air or pace<.078 or low<.52 or tvIn then
+				feet[slot]=nil
+				if air then goal+=Y*size*(.6+.15*s) end
+			else
+				if not st then
+					st={anchor=goal}
+					feet[slot]=st
+				end
+				local lead=load*stride*.5
+				if swing>0 then
+					st.start=st.start or st.anchor
+					local nextPoint=surface(ctr+front*(lead+(1-phaseAt)*stride)*size)
+					local blend=ease(swing,.034,.98)
+					lift=sin(pi*swing)^1.55
+					coil=pulse(swing,0,.24,.31,.91)
+					local raise=lift*(arm and mix(.91,.606,flat) or mix(.994,.625,flat))
+					local bow=basis.RightVector*s*(.249*lift+.258*coil)
+					st.anchor=st.start:Lerp(nextPoint,blend)+(Y*raise+bow-front*.23*coil)*size
+				else
+					if st.start then
+						st.start=nil
+						st.anchor=surface(ctr+front*(lead-phaseAt*stride)*size)
+						if pace>.42 then
+							footfall(i+(arm and 2 or 0))
+							if clock<wetEnd then stain(cast(st.anchor+Y*.37,-Y*1.1),arm and .45 or .31,clock) end
+						end
+					end
+					if (st.anchor-ctr).Magnitude>size*2.35 then
+						st.anchor=st.anchor:Lerp(goal,rate(dt,18))
+					end
+				end
+				goal=goal:Lerp(st.anchor,pace)
+			end
+			return basis:PointToObjectSpace(goal)/size,lift*pace,coil*pace
+		end
+		local function hinge(root,dest,pole,a,b)
+			local axis=unit(dest-root,-Y)
+			local length=max(.032,(dest-root).Magnitude)
+			local proj=clamp((length*length+a*a-b*b)/(2*length),-a+.002,a-.002)
+			return root+axis*proj+tangent(pole,axis)*math.sqrt(max(.001,a*a-proj*proj))
+		end
+		local function crawlBody(hip,chest,h,low,flat)
+			local twist=sin(ph-.61)*pace
+			local load=cos(ph*2-.69)*pace
+			local step=sin(ph*2+.56)*pace
+			local inhale=sin(clock*2.82)
+			local stalk=pulse(clock%5.87,2.72,2.887,3.054,3.84)*(1-pace)
+			local x=mix(.232,.309,flat)*twist
+			local y=mix(2.467,.845,flat)+.038*inhale+mix(.145,.076,flat)*load
+			local z=mix(.59,1.18,flat)+.146*step
+			local base=CF(x,y,z)*A(-.23-.91*flat,.19*twist,-.104*twist)
+			local lean=mix(.669,1.414,flat)+.081*step+.045*stalk
+			local pivot=base.Position+V(-x*1.66,1.933*cos(lean),-1.933*sin(lean))
+			local trunk=CF(pivot)*A(-lean,-.247*twist+.027*inhale,.215*twist+.051*stalk)
+			local bend=mix(.635,1.33,flat)-.053*step+.101*stalk
+			local headAt=pivot+V(.126*twist+.079*sin(clock*1.26),1.807*cos(bend),-1.807*sin(bend))
+			local skull=CF(headAt)*A(-.114+.251*flat+.047*load-.117*stalk,.092*twist+.178*stalk,.096*twist-.095-.184*stalk)
+			return hip:Lerp(base,low),chest:Lerp(trunk,low),h:Lerp(skull,low)
+		end
+		local function crawlArm(i,s,cycle,shldr,low,flat,dt)
+			local point,lift,coil=claw(i,s,cycle,true,low,flat,dt)
+			local dx=point.X-shldr.X
+			local dz=point.Z-shldr.Z
+			local axis=unit(V(.137*s-.175*dx,mix(1,.352,flat)-.046*coil,
+				mix(-.087-.28*dz,.93-.131*(dz+3),flat)+.094*coil),Y)
+			local wrist=point+axis*3.47
+			local reach=wrist-shldr
+			if reach.Magnitude>3.64 then
+				local near=shldr+reach.Unit*3.64
+				wrist=point+unit(near-point,Y)*3.47
+			end
+			local pole=V(s*1.31,-.23+.792*flat+.412*coil,.912-.21*flat+.16*lift)
+			local elbow=hinge(shldr,wrist,pole,1.891,1.778)
+			return elbow,wrist,point
+		end
+		local function stepTip(i,s,u,dt,run,weight,low)
+			local fwd=basis.LookVector
+			local stride=mix(6.26,9.12,run)
+			local support=mix(.548,.426,run)
+			local side=s*mix(.397,.538,weight)+.023
+			local restPoint=V(side,0,.065+.035*s)
+			local pad=basis*(restPoint*size)
+			local function surface(p)
+				local floor=cast(p+Y*1.52*size,-Y*3.1*size)
+				return floor and floor.Position+Y*.018 or p+Y*.018
+			end
+			local function touchdown(ahead)
+				return surface(pad+fwd*size*ahead)
+			end
+			local lead=stride*support*.5+mix(.12,.34,run)
+			local idle=surface(pad)
+			local st=feet[10+i]
+			local active=not air and not tvIn and weight>.085 and low<.61
+			if not st or not active then
+				st={p=idle}
+				feet[10+i]=st
+			end
+			if active then
+				if u<support then
+					if st.from then
+						st.p=touchdown(lead-u*stride)
+						st.from=nil
+						if weight>.44 then
+							footfall(i)
+							if clock<wetEnd then stain(cast(st.p+Y*.43,-Y*1.6),rand(.27,.58),clock) end
+						end
+					end
+					local gap=st.p-pad
+					if gap.Magnitude>2.91*size or gap:Dot(basis.RightVector)*s < -.46*size then
+						st.p=st.p:Lerp(touchdown(lead-u*stride),rate(dt,18))
+					end
+				else
+					st.from=st.from or st.p
+					local q=(u-support)/(1-support)
+					local reach=touchdown(lead+(1-u)*stride)
+					local swing=ease(q,.086,.951)
+					local tuck=pulse(q,0,.28,.39,.84)
+					local lift=sin(pi*q)^1.55*mix(.824,1.425,run)
+					local kick=pulse(q,.563,.795,.809,1)
+					local bend=-mix(.18,.56,run)*tuck+.24*kick
+					local arc=Y*(lift+.25*tuck)+fwd*bend+basis.RightVector*s*.097*sin(pi*q)
+					st.p=st.from:Lerp(reach,swing)+arc*size
+				end
+			end
+			local result=idle:Lerp(st.p,weight)
+			local tip=basis:PointToObjectSpace(result)/size
+			if air then tip+=V(.12*s,.93+.266*s,.871+.854*s) end
+			return tip
+		end
+		local function gaitFrame(dt)
+			local motion=plane(velocity,Y)
+			local fast=ease(motion.Magnitude,16,32)
+			runMix=mix(runMix,fast,rate(dt,10))
+			local dir=unit(motion,basis.LookVector)
+			bank=mix(bank,clamp(basis.RightVector:Dot(dir),-.6,.6),rate(dt,11))
+			return runMix
+		end
+		local function armPath(s,shldr,cycle,move,run)
+			local wave=sin(cycle-.74)
+			local rock=cos(cycle+.293)
+			local drag=sin(cycle-1.11)
+			local load=cos(2*cycle-.35)
+			local x=1.018+.046*cos(clock*1.11+.743*s)
+			local idle=V(s*x,.052+.054*(1+sin(clock*1.24+s)),.064+.062*s)
+			local bend=mix(.425,.885,run)+wave*mix(.153,.192,run)+s*.047
+			local idleJoint=shldr+V(.041*s,-1.859,.163+.033*sin(clock+s))
+			local sweep=V(s*(.087+.089*rock),-1.92*cos(bend),1.92*sin(bend))
+			local elbow=idleJoint:Lerp(shldr+sweep,move)
+			local wrist=elbow+V(s*(.097+.056*drag),-1.733,.05-.086*s)
+			local reach=mix(-.094,-.305,run)-.348*rock-.127*wave
+			local drift=mix(.032,.105,run)+.182*drag
+			local lead=elbow+V(s*(.122+.101*wave),-1.778+.06*load,reach)
+			wrist=wrist:Lerp(lead,move)
+			local point=V(wrist.X+.039*s,max(.038,wrist.Y-3.59+.109*rock),wrist.Z+drift)
+			return elbow,wrist,idle:Lerp(point,move)
+		end
+		local function huntingArm(a,s,root,joint,wrist,tip,focus,low)
+			local t=a.t
+			local strength,goal,pole=0,tip,V(s*.83,.066,.77)
+			local axis=unit(focus-root,-Z)
+			local reach=focus+axis*.57
+			local edge=axis
+			if a.id=="Slash" then
+				-- The idle blade is the launch point. The opposite elbow takes the weight.
+				local twin=a.step==3
+				local cut=a.step==2
+				local c=a.contact
+				local u=ease(t,0,c)
+				local tear=ease(t,a.release-.036,a.release+.107)
+				local relax=ease(t,a.release+.084,a.durA)
+				local pluck=pulse(t,c+.028,a.release,a.release+.119,a.durA)
+				if not twin and s~=(cut and -1 or 1) then
+					strength=pulse(t,0,c+.04,a.release+.03,a.durA)
+					goal=V(s*(cut and 2.98 or 2.13),.04,cut and -1.32 or -.49)
+					pole=V(1.46*s,1.05,.48)
+					edge=-Y
+				else
+					strength=u*(1-relax)
+					local alongCut=twin and V(-s*.83,-.33,-.77)
+						or cut and V(1.1,-.34,-.66) or V(-.26,.36,-1)
+					edge=unit(axis*.52+alongCut,axis)
+					local arc=sin(u*pi)
+					local path=twin and V(s*2.5,1.75,-.53) or cut and V(-3,1.15,.42) or V(.73,-.69,-1.02)
+					local rip=twin and V(s*3.1,1.52,.68) or cut and V(2.82,-.35,.76) or V(2.03,1.37,1.71)
+					goal=focus+edge*.69+path*arc+rip*tear
+					goal+=V(twin and s*(.27-.55*pluck) or 0,twin and .19*s or 0,0)
+					pole=V(s*(1.07+.45*pluck),.172+.92*arc+.44*pluck,.94)
+				end
+			elseif a.id=="Lance" then
+				local slam=pulse(t,.588,.796,.966,1.321)
+				if s>0 then
+					strength=pulse(t,.035,.206,a.prey and 1.087 or .248,a.prey and 1.56 or .682)
+					goal=focus+axis*.49+V(0,-.168*slam,0)
+					pole=V(.874,.43+.45*slam,.96)
+				else
+					strength=pulse(t,.21,.617,.993,1.413)*(a.prey and 1 or 0)
+					goal=V(-2.51,.051,-2.445)
+					edge=-Y
+					pole=V(-1.24,.34,.82)
+				end
+			elseif a.id=="Skewer" then
+				local sign=a.mirror or 1
+				if s*sign<0 then
+					local twist=pulse(t,.61,.973,1.68,2.25)
+					strength=pulse(t,.004,.344,a.prey and 2.084 or .36,a.prey and 2.649 or .74)
+					goal=focus+V(.34*s,.09,.16)
+					edge=unit(axis+V(.19*sign*twist,.06*twist,0),axis)
+					pole=V(.934*s,-.62+.81*twist,.851)
+				else
+					if not a.prey then return joint,wrist,tip end
+					local up=ease(t,1.018,1.669)
+					local down=ease(t,1.69,1.934)
+					local pull=ease(t,2.063,2.463)
+					strength=pulse(t,.752,1.275,2.149,2.67)
+					local sky=V(6.51*s,8.52,1.29):Lerp(V(2.16*s,11.87,-1.69),up)+V(1.09*s,.81,0)*sin(pi*up)
+					goal=sky:Lerp(focus+V(.06*s,-.639,-.257),down)
+					goal+=V(2.19*s,.94,.13)*pull+V(1.98*s,.81,-2.61)*sin(pi*down)
+					edge=unit(V(.519*s,.881,0):Lerp(axis,down)+V(.84*s,0,-.224)*sin(pi*down),axis)
+					pole=V(1.13*s,.52,.71)
+				end
+			end
+			if strength<.00001 then return joint,wrist,tip end
+			goal=V(goal.X,max(.038,goal.Y),goal.Z)
+			local elbowPole=pole+V(0,.22*low,0)
+			local span=goal-root
+			local alongRay=unit(span,-Y)
+			local offset=tangent(elbowPole,alongRay)
+			local elastic=clamp((span.Magnitude-7.02)*.44,0,1.41)
+			local length=3.465+elastic
+			local dev=clamp((7.14-span.Magnitude)*.11,.03,.627)
+			local target=goal-unit(edge:Lerp(alongRay,.43)-offset*dev,alongRay)*length
+			local mid=hinge(root,target,elbowPole,1.91,1.821)
+			local e=joint:Lerp(mid,strength)
+			local w=wrist:Lerp(target,strength)
+			local pt=tip:Lerp(goal,strength)
+			return e,w,pt
+		end
+		local function lock(w,...)
+			local pts={...}
+			for i,p in pts do
+				local x=-p.X
+				local lower=pale and ease(-p.Y,.18,.72) or 0
+				pts[i]=V(x*(pale and .98-.094*lower or 1.034),p.Y*(1+.072*lower),p.Z)
+			end
+			locks[#locks+1]={w=w,points=pts}
+		end
+		if pale then
+			lock(.133,V(-.236,.309,.074),V(-.167,.593,.114),V(.005,.693,.038),V(.176,.605,.057),V(.206,.364,.088))
+			lock(.067,V(.315,.245,.178),V(.505,.411,.113),V(.598,.335,.045),V(.538,.171,-.093),V(.36,.037,-.13))
+			lock(.062,V(-.186,.272,.07),V(-.429,.416,.102),V(-.591,.264,.14),V(-.607,.034,.099),V(-.438,-.185,.018))
+			lock(.068,V(.41,.148,.02),V(.543,.05,-.094),V(.552,-.203,-.137),V(.462,-.281,-.085),V(.269,-.211,.035))
+			lock(.043,V(-.353,.052,.11),V(-.614,-.061,-.043),V(-.654,-.286,.012),V(-.487,-.492,-.101),V(-.264,-.44,-.095))
+			lock(.046,V(-.359,-.105,.077),V(-.493,-.449,.067),V(-.48,-.807,.062),V(-.358,-.947,-.138),V(-.109,-.841,-.215),V(.201,-.62,-.116))
+			lock(.056,V(.252,-.149,.018),V(.412,-.601,.123),V(.405,-1.018,-.012),V(.274,-1.262,-.143),V(-.073,-1.384,-.199),V(-.388,-1.132,-.061),V(-.385,-.754,.035))
+			lock(.033,V(.224,-.025,.361),V(.375,-.466,.265),V(.233,-.816,-.142),V(.278,-1.064,-.206),V(.478,-1.243,.031),V(.311,-1.406,.159),V(.119,-1.216,.178))
+			lock(.041,V(-.301,-.18,.084),V(-.353,-.492,.31),V(-.111,-.848,.309),V(.231,-.819,.217),V(.353,-.655,-.026),V(.282,-.378,-.103))
+			lock(.039,V(-.253,-.02,.253),V(-.396,-.484,.337),V(-.267,-.931,.184),V(.177,-1.253,.172),V(.372,-1.086,.077),V(.193,-.692,.137))
+			lock(.053,V(.164,.236,.253),V(.314,.256,.468),V(.23,-.063,.528),V(-.133,-.459,.407),V(-.276,-.387,.246))
+		else
+			lock(.077,V(-.28,.22,.07),V(-.35,.49,.18),V(-.26,.62,.34),V(-.06,.53,.26),V(.07,.31,.06))
+			lock(.075,V(-.12,.35,.1),V(.13,.5,.13),V(.293,.786,.22),V(.305,.642,.304),V(.16,.3,.28))
+			lock(.059,V(-.18,.19,-.1),V(-.52,.32,-.02),V(-.57,.41,.13),V(-.34,.37,.31),V(.21,.32,.41))
+			lock(.085,V(.21,.28,.05),V(.57,.24,.28),V(.75,-.1,.3),V(.66,-.28,.08),V(.34,-.12,-.07),V(.26,-.32,-.16))
+			lock(.066,V(-.32,.19,.16),V(-.39,-.06,.33),V(-.57,-.33,.16),V(-.38,-.44,-.03),V(-.1,-.38,-.07))
+			lock(.072,V(.29,.06,.24),V(.56,-.39,.12),V(.36,-.62,.02),V(.6,-.92,.17),V(.47,-1.23,.29),V(.08,-1.46,.34))
+			lock(.042,V(.23,-.27,.09),V(.76,-.44,.28),V(.86,-.82,.33),V(.74,-1.04,.21),V(.4,-1.08,.12),V(.24,-.91,.15))
+			lock(.044,V(-.21,-.19,.28),V(-.42,-.45,.29),V(-.63,-.83,.24),V(-.57,-1.01,.36),V(-.24,-.92,.48),V(.13,-.65,.32))
+			lock(.079,V(-.1,.31,.36),V(-.04,.06,.72),V(-.3,-.24,.74),V(-.17,-.55,.61),V(.16,-.71,.56),V(.28,-1.09,.36))
+			lock(.034,V(.2,.21,.23),V(.48,.52,.33),V(.44,.16,.56),V(.73,.02,.53),V(.61,-.46,.51),V(.14,-.67,.32))
+			lock(.03,V(-.21,.2,-.12),V(-.51,-.14,-.05),V(-.66,-.12,.27),V(-.38,-.53,.39),V(-.24,-1.09,.23))
+			lock(.048,V(-.25,.25,.12),V(-.3,.55,-.03),V(.12,.43,-.07),V(.35,.34,.23))
+			lock(.019,V(-.21,.06,.24),V(-.51,.19,.09),V(-.69,.041,.3),V(-.57,-.39,.31),V(-.79,-.56,.04),V(-.54,-.74,.07))
+			lock(.022,V(.24,.125,.11),V(.54,-.095,.12),V(.43,-.33,.18),V(.59,-.84,.151),V(.48,-.98,.20),V(.36,-.87,.15))
+			lock(.045,V(.27,.18,.01),V(.31,.44,.03),V(.18,.49,.032),V(.04,.31,.05))
+		end
+		local skullOffset=V(0,.026,.067)
+		local function dress(skull,j,path)
+			local pts=path.points
+			local n=#pts
+			local tint=j%3==0 and crease or tar
+			path.knots={} path.curves={}
+			for k,v in pts do
+				local dv=(pts[min(k+1,n)]-pts[max(k-1,1)])/(pale and 5.26 or 6)
+				local axis=unit(dv,X)
+				local t=(k-1)/(n-1)
+				local free=k==n and v.Magnitude>.52
+				local w=path.w*(1-.18*t)*(free and .31 or 1)
+				local joint=make("Attachment",skull,{Name="Knot",CFrame=CFrame.fromMatrix((v-skullOffset)*rigSize,axis,tangent(Y,axis))})
+				path.knots[k]={joint=joint,r=dv.Magnitude,w=w,rest=v-skullOffset,
+					flex=sin(pi*t)*(.21+abs(v.Y))+(v.Y<-.5 and t*t*.65 or 0)}
+				if k>1 then
+					local prev=path.knots[k-1]
+					path.curves[k-1]=make("Beam",skull,{Name="Curl",Attachment0=prev.joint,Attachment1=joint,
+						Segments=8,FaceCamera=true,LightInfluence=.56,LightEmission=0,
+						Transparency=NumberSequence.new(0),Color=ColorSequence.new(tint)})
+				end
+			end
+		end
+		local function head(h,open)
+			local skull=oval(h*CF(skullOffset),pale and V(.981,.944,.897) or V(.857,.866,.847),tar)
+			oval(h*CF(0,-.16,.021),pale and V(.744,.815,.817) or V(.638,.751,.71),tar)
+			oval(h*CF(0,.168,-.086),pale and V(.898,.592,.727) or V(.747,.563,.697),tar)
+			for j,path in locks do
+				if not path.knots then dress(skull,j,path) end
+				if not path.scale or abs(path.scale-rigSize)>.0005 then
+					path.scale=rigSize
+					for k,b in path.curves do
+						local u,v=path.knots[k],path.knots[k+1]
+						b.CurveSize0=u.r*rigSize b.CurveSize1=v.r*rigSize
+						b.Width0=u.w*rigSize b.Width1=v.w*rigSize
+					end
+				end
+				local wave=V(.042*sin(clock*2.7+j),.027*cos(clock*2.05+j),.046*sin(clock*2.21+j*.4))*(1+pace*.57)
+				if pale then wave=wave*.538+V(-bank*.078+.039*sin(ph-.54),.024*cos(2*ph),.096+.196*runMix)*pace end
+				for k,pt in path.knots do
+					local p=pt.rest+(wave+X*.016*sin(clock*4.8-k*.83+j))*pt.flex
+					pt.joint.Position=p*rigSize
+					if world~=workspace and k>1 then
+						local prev=path.knots[k-1]
+						local a=prev.joint.Position/rigSize
+						local b=a+prev.joint.Axis*prev.r
+						local c=p-pt.joint.Axis*pt.r
+						local last=a
+						local samples=pale and 5 or 3
+						for j2=1,samples do
+							local u=j2/samples local v=1-u
+							local nextPt=a*v^3+b*(3*v*v*u)+c*(3*v*u*u)+p*u^3
+							wire(h*(skullOffset+last),h*(skullOffset+nextPt),mix(prev.w,pt.w,u-.16),tar)
+							last=nextPt
+						end
+					end
+					if k>1 and k<#path.knots then
+						local d=pt.w*1.022
+						oval(h*CF(p+skullOffset),V(d,d,d),RGB(8,7,10),neon)
+					end
+				end
+			end
+			if pale then porcelain(h,open) return end
+			local face=h*CF(-.013,-.064,-.351)*A(-.011,-.042,.016)
+			local mask=RGB(206,198,200)
+			local cheek=RGB(188,180,185)
+			local rim=RGB(151,144,153)
+			local socket=RGB(103,96,109)
+			oval(face*CF(.001,.08,-.027)*A(.025,0,-.02),V(.461,.355,.193),mask)
+			oval(face*CF(-.005,-.049,-.024)*A(.063,-.018,-.054),V(.337,.496,.217),mask)
+			oval(face*CF(-.004,-.091,-.029)*A(0,0,-.057),V(.287,.341,.195),cheek)
+			for s=-1,1,2 do
+				local f=face*CF(.104*s,.112+.008*s,-.11)*A(.084,-.224*s,.038*s)
+				oval(f*CF(.002*s,-.013,.008)*A(0,0,-s*.2),V(.132,.093,.02),rim)
+				oval(f*CF(-.003*s,.003,-.002),V(.088,.054,.019),socket)
+				piece("Eye",V(.039,.03+s*.003,.017),f*CF(-.003*s,.001,-.012),RGB(14,12,17),neon,"o")
+				rod(f*V(-.047*s,.024,-.009),f*V(.043*s,.028,-.006),.009,.01,RGB(84,78,87))
+				oval(f*CF(.001*s,.055,.013)*A(.03,-.121*s,.046*s),V(.138,.049,.036),mask)
+				rod(f*V(.042*s,-.007,.001),f*V(.018*s,-.037,-.004),.008,.009,socket)
+				oval(face*CF(.156*s,.017,-.057)*A(.1,-s*.39,-s*.54),V(.116,.178,.081),cheek)
+				rod(face*V(.128*s,-.043,-.063),face*V(.074*s,-.193,-.061),.049,.039,cheek)
+				rod(face*V(.038*s,.074,-.105),face*V(.057*s,-.08,-.105),.037,.048,mask)
+				rod(face*V(.076*s,-.192-open*.04,-.125),face*V(.103*s,-.163,-.09),.009,.008,crease)
+				oval(face*CF(.033*s-.009,-.103,-.147),V(.052,.042,.044),cheek)
+				oval(face*CF(.03*s-.009,-.111,-.165),V(.016,.01,.007),socket)
+			end
+			oval(face*CF(-.006,.013,-.133)*A(.224,-.04,-.068),V(.089,.286,.079),mask:Lerp(cheek,.54))
+			oval(face*CF(-.01,-.092,-.161)*A(.11,.07,-.041),V(.075,.063,.056),mask)
+			rod(face*V(-.058,-.151,-.124),face*V(.067,-.157,-.119),.031,.021,cheek)
+			local jaw=face*CF(-.007,-.191-open*.083,-.059)*A(-open*.28,0,-.05)
+			oval(jaw*CF(.003,-.073,.022)*A(-.23,0,-.04),V(.149,.227,.143),mask)
+			oval(jaw*CF(-.006,-.145,.047),V(.087,.117,.099),cheek)
+			rod(jaw*V(-.071,-.047,-.053),jaw*V(.063,-.055,-.052),.036,.032,cheek)
+			piece("Mouth",V(.173,.052+open*.124,.029),face*CF(.002,-.19-open*.04,-.114)*A(0,0,-.048),crease,neon,"o")
+		end
+		pose=function(dt)
+			count=0
+			rigSize=size
+			rigCF=basis
+			local a=act or {}
+			local id,t=a.id,a.t or 0
+			local sec=tvIn and clock-tvIn.breakAt or 20
+			local rise=ease(sec,.97,1.86)
+			local folded=1-rise
+			local spring=pulse(sec,1.26,1.62,1.74,2.04)
+			local wind=pulse(sec,1.91,2.17,2.25,2.354)
+			local blow=pulse(sec,2.22,2.372,2.47,2.86)
+			local tuck=pulse(sec,.62,1.04,1.19,1.59)
+			local low,flat,sitDown=stance,prone,rest
+			local walk=pace*(1-low)*(1-sitDown)
+			local stride=(ph/tau)%1
+			local driveL=pulse(stride,.012,.123,.305,.485)
+			local driveR=pulse(stride,.496,.641,.83,.997)
+			local shock=pulse(stride,.362,.412,.419,.53)+.67*pulse((stride+.12)%1,.022,.077,.089,.222)
+			local stalk=walk*(driveL-driveR)
+			local sway=.32*sin(ph+.135)*pace+.77*stalk
+			local bob=(-.105*cos(ph*2-.41)-.04*sin(ph*4))*pace+walk*(.14*driveR-.33*shock-.17*driveL)
+			local flinch=pulse((ph/tau)%2,.18,.224,.34,.59)*walk
+			local trailMotion=sin(ph-.85)*walk
+			local breath=sin(clock*2.05)*.041
+			local twist=math.noise(clock*1.3,25)*.073+.057*pace*sin(ph*2-.45)
+			local snap=pulse(clock%6.8,3.07,3.15,3.53,3.73)*(1-pace)
+			local stab=not pale and id=="Lance" and pulse(t,.09,.275,a.prey and 1.02 or .34,a.prey and 1.44 or .78) or 0
+			local grab=id=="Devour" and pulse(t,.341,.536,a.prey and 3.13 or .58,a.prey and 3.79 or .96) or 0
+			local raise=id=="Devour" and pulse(t,.53,1.02,1.17,1.66) or 0
+			local tear=id=="Devour" and pulse(t,3.04,3.25,3.41,3.94) or 0
+			local stomp=id=="Stomp" and pulse(t,.01,.306,1.79,2.44) or 0
+			local kick=id=="Stomp" and pulse(t,.02,.278,.303,.47) or 0
+			local strike=not pale and id=="Slash" and pulse(t,0,.112,.304,.604) or 0
+			local slice=ease(t,.111,.24)
+			local lunge=id=="Dash" and pulse(t,0,.1,.26,.48) or 0
+			local reel=id=="Devour" and pulse(t,0,.34,.37,.548) or 0
+			local crush=id=="Stomp" and pulse(t,.76,1.42,1.58,2.31) or 0
+			local hook=id=="Hook" and a.prey and pulse(t,.32,.88,.93,1.21) or 0
+			local rake=id=="Rend" and pulse(t,.04,.45,a.prey and 1.53 or .51,a.prey and 1.88 or .91) or 0
+			local slam=id=="Hook" and a.prey and pulse(t,.94,1.21,1.41,2.01) or 0
+			local voice=voxEnd>clock and abs(sin(clock*17)+.18*sin(clock*41))*.76 or 0
+			local draw=max(low,rake*.66,slam,grab*(.74-.53*raise),stomp*.24,strike*.49,stab*.49,lunge*.69,crush*.42)
+			local tilt=clamp(.042+draw*.64+.14*pace+walk*(.227+.126*shock)+.078*stalk+.19*grab-.43*raise-.39*hook+flat*.94+sitDown*.27-.36*tear-.34*reel+.24*crush,-.5,1.785)
+			local height=mix(mix(mix(5.58,2.28,draw),1.31,flat),.34,sitDown)+bob+breath*.7+stomp*.26
+			local hip=CF(.375*sway,height-.364*pace,.31*draw+flat*1.22+.27*walk)*A(-tilt*.46,-.246*cos(ph)*pace,.047-.132*sway)
+			local sternum=hip.Position+V(-.104-.203*sway-.113*trailMotion,1.92*cos(tilt)+breath,-1.92*sin(tilt))
+			local chest=CF(sternum)*A(-tilt-.04,.31*cos(ph-.47)*pace+twist+strike*(slice-.48)*(a.step==2 and -1 or 1),.193-.197*sway-.092*trailMotion)
+			local bend=tilt*.78+.068+.26*walk+.134*trailMotion-.31*hook+.14*grab-.58*flat
+			local neck=sternum+V(.076+.064*sin(clock*.81)-.225*trailMotion,1.69*cos(bend)+breath,-1.69*sin(bend))
+			local h=CF(neck)*A(-.038-.19*pace+.226*walk-.175*grab-.146*shock*walk+.47*hook+.16*flat+twist,.13*sin(clock*1.17)-snap*.37+.12*sway-.264*flinch,-.107+twist-.23*snap+.09*tear-.348*flinch+.097*trailMotion)
+			local pinning=pale and id=="Skewer"
+			local held=pinning and a.prey~=nil
+			local stoop=pinning and pulse(t,0,.348,.399,held and .96 or .74) or 0
+			local recoil=held and pulse(t,1.037,1.622,1.703,1.958) or 0
+			local fold=held and pulse(t,1.683,1.941,2.086,2.656) or 0
+			local openJaw=held and pulse(t,.566,1.064,1.932,2.325) or 0
+			local run=pale and gaitFrame(dt) or 0
+			local upright=walk*(1-draw)
+			if pale then
+				local wave=sin(ph-.783)
+				local plantLoad=cos(2*ph-.629)
+				local yaw=sin(ph+.242)
+				local cross=cos(ph-.714)
+				local flex=(.035*sin(ph*2-.82)+.023*sin(ph+.34))*upright
+				local angle=.05+.43*draw+.149*flat+.21*sitDown+.514*stoop-.29*recoil+.71*fold
+				angle+=mix(.146,.538,run)*upright+flex
+				local height0=mix(mix(mix(5.635,2.28,draw),1.31,flat),.34,sitDown)
+				local ride=mix(-.329,-.736,run)+mix(.086,.172,run)*plantLoad-.063*sin(ph*4-.39)
+				local roll=(mix(.057,.118,run)*wave+bank*.442)*upright
+				hip=CF(.107*wave*upright,height0+breath*.45+ride*upright-.28*stoop-.39*fold,
+					.18*draw+1.26*flat+.12*upright)
+					*A(-angle*.26,-yaw*mix(.105,.18,run)*upright,-roll*.394)
+				local side=.031+(.168*wave+bank*.86)*upright
+				sternum=hip.Position+V(side,1.946*cos(angle)+breath,-1.946*sin(angle))
+				chest=CF(sternum)*A(-angle-.034,.21*cross*upright+twist*.41+.26*recoil-.32*fold+.62*strike*(slice-.48),
+					-.025-roll-.126*recoil+.13*fold)
+				local lean=angle*.715+.024+mix(.156,.475,run)*upright-.54*flat+.264*openJaw
+				local lag=(sin(ph-1.23)*.114+bank*.446)*upright
+				local at=sternum+V(.06*sin(clock*.826)+lag,1.825*cos(lean)+breath-.087*plantLoad*upright,-1.825*sin(lean))
+				h=CF(at)*A(-.061+sin(clock*1.79)*.025-.15*upright+.083*flex-.33*stoop-.393*fold-.21*openJaw+.17*voice+.071*flat,
+					.077*sin(.837*clock)-.157*snap+.39*bank*upright+.18*openJaw,-.074-.086*wave*upright+.36*twist-.133*snap+.16*fold)
+				if pinning then
+					local sign=a.mirror or 1
+					local freeze=held and pulse(t,.37,.878,1.13,1.614) or 0
+					chest*=A(0,sign*(.239*recoil-.183*fold-.103*freeze),sign*(.13*stoop-.12*freeze))
+					h*=A(-.32*freeze-.29*fold,.29*sign*freeze,-sign*(.264*freeze+.148*fold))
+				end
+				if low>.0001 and not tvIn then
+					hip,chest,h=crawlBody(hip,chest,h,low,flat)
+					sternum=chest.Position
+				end
+				if voice>0 then
+					local jerk=voice*voice
+					chest*=A(.072*jerk,0,.041*voice)
+					h*=A(.13*voice,.164*sin((voxEnd-clock)*7.4),-.14*jerk)
+				end
+				if sitDown>.001 then
+					local bow=sitDown*(.53+.071*sin(clock*1.6))
+					chest*=A(-bow*.38,-.22*bow,.16*bow)
+					h=h*CF(-.22*bow,-.79*bow,-2.16*bow)*A(-bow,.28*bow,.34*bow)
+					sternum=chest.Position
+				end
+			if id=="Slash" then
+				local c,r=a.contact,a.release
+				local twin=a.step==3
+				local cut=a.step==2
+				local s=cut and -1 or 1
+				local dart=pulse(t,0,c,c+.047,a.durA-.068)
+				local wrench=pulse(t,c+.045,r+.034,r+.085,a.durA)
+				local stab=pulse(t,0,c*.83,r+.017,a.durA-.053)
+				local after=pulse(t,r+.052,r+.14,r+.166,a.durA)
+				local turn=twin and .126*dart or s*((cut and .65 or .42)*dart-.51*wrench)
+				local curve=((twin and .98 or cut and .78 or .705)*dart+.14*stab-.2*wrench)*(1-.8*flat)
+				local offset=V((twin and 0 or s)*(.42*dart-.22*wrench),
+					-(1-.87*low)*((twin and 1.63 or .93)*dart+.23*stab-.23*wrench),-.89*dart-.18*wrench)
+				local hingePoint=hip.Position
+				local shift=CF(hingePoint+offset)
+				local piv=shift*A(-curve,turn,-.194*s*dart+.236*s*wrench)*CF(-hingePoint)
+				hip=shift*hip.Rotation*A(-curve*.32,turn*.49,.067*s*dart)
+				chest=piv*chest
+				sternum=chest.Position
+				local gaze=piv*h
+				h=CF(gaze.Position)*h.Rotation*A(-.59*stab+.22*wrench-.147*after,
+					-turn*.61+.18*s*after,-.34*s*dart+.47*s*wrench-.142*s*after)
+				openJaw=min(1,.79*stab+.53*wrench)
+			elseif id=="Lance" then
+				local primary=false
+					local contact=primary and a.contact or .206
+					local drive=pulse(t,0,contact,contact+.043,primary and a.durA or .568)
+					local pull=not primary and a.prey and pulse(t,.193,.528,.586,.795) or 0
+					local pin=not primary and a.prey and pulse(t,.58,.799,1.015,1.505) or 0
+					local side=a.step==2 and -1 or a.step==3 and .12 or 1
+					local bite=drive+pin
+					local drop=(1-.84*low)*(1-.26*flat)
+					local pitch=(.58*drive+.93*pin-.126*pull)*(1-.87*flat)
+					local turn=(.343*side*drive-.314*pull+.248*pin)*(1-.51*flat)
+					hip=hip*CF(.135*side*bite,-drop*(.828*drive+1.336*pin),-.22*bite)*A(-pitch*.19,turn*.34,0)
+					local hingePoint=hip.Position
+					local piv=CF(hingePoint)*A(-pitch,turn,-side*.126*bite)*CF(-hingePoint)
+					chest=piv*chest
+					sternum=chest.Position
+					local gaze=piv*h
+					h=CF(gaze.Position)*h.Rotation*A(-.467*bite+.123*pull,-turn*.34,.147*side*bite)
+					openJaw=.481*drive+.754*pin+.289*pull
+				end
+			end
+			if pale and tvIn then
+				local reach=ease(sec,.09,.673)
+				local creep=ease(sec,.62,3.54)
+				local lift=ease(sec,3.774,4.848)
+				local unwind=ease(sec,4.58,5.575)
+				local jerk=pulse(sec,4.321,4.736,4.831,5.46)
+				local eye=.89+.11*ease(sec,-tvIn.delay*.826,-.218)+.024*sin(clock*3)
+				local thud=tvIn.thump and math.exp(-12*(clock-tvIn.thump)) or 0
+				local twitch=pulse(sec,.762,1.23,1.66,2.284)
+				local nod=pulse(sec,2.21,2.46,2.73,3.665)
+				local dip=pulse(sec,4.098,4.598,4.801,5.488)
+				rigCF=tvIn.frame:Lerp(basis,ease(sec,4.3,5.641))
+				local pelvis=CF(.03,1.69-.35*reach+.13*creep+3.99*lift,2.89-1.383*creep-1.46*lift)*A(-1.43+.786*lift,0,-.091*twitch)
+				local ribs=CF(.166*twitch,1.785-.55*reach-.32*creep+5.357*lift,2.11-1.37*reach-1.577*creep-.811*lift)
+					*A(-1.394+.527*lift,-.057*twitch,.05+.158*nod)
+				local mask=CF(.237*twitch-.19*nod,1.923-.49*reach-.21*creep+.28*twitch+.123*nod+3.708*lift+.113*thud,
+					1.69-.54*eye-.215*thud-2.296*reach-1.401*creep-.467*lift+.73*(1-ease(sec,.135,.502)))
+					*A(-.124-.263*reach+.21*twitch+.256*nod-1.449*dip,.096*sin(sec*3)+.19*nod,-.119-.396*twitch+.565*nod-.18*dip)
+				hip=pelvis:Lerp(hip,unwind)
+				chest=ribs:Lerp(chest,ease(sec,4.658,5.54))
+				h=mask:Lerp(h,ease(sec,4.788,5.624))
+				if sec<0 then
+					local wt=1-ease(sec,-.46,0)
+					h*=A(.064*sin(clock*1.78)*wt,.158*sin(clock*1.284)*wt,(-.17*abs(sin(clock*.79))+.155*snap)*wt)
+					openJaw=.28*pulse(clock%3.8,1.12,1.55,1.96,2.52)*wt
+				end
+				sternum=chest.Position
+				openJaw=max(openJaw,jerk,.64*nod)
+			elseif tvIn then
+				rigCF=tvIn.frame:Lerp(basis,ease(sec,2.51,2.979))
+				local thrust=ease(sec,.075,.53)
+				local drive=ease(sec,.53,1.065)
+				local slide=ease(sec,.32,1.09)
+				local knock=tvIn.thump and math.exp(-8*(clock-tvIn.thump)) or 0
+				local bloom=ease(sec,-4.73,-3.38)+.14*knock
+				local breach=pulse(sec,-.024,.157,.186,.421)
+				local lowHip=CF(.06*slide,1.63-.48*thrust+.77*drive,2.99-4.81*slide)*A(-1.36+.28*drive,.085,0)
+				local lowChest=CF(.08*sin(sec*8),1.75-.61*thrust+1.79*drive+.78*breach,2.02-3.84*thrust-1.82*drive-.83*breach)*A(-1.37+.39*drive,-.07,.13*thrust)
+				local lowHead=CF(-.22*thrust+.21*drive,1.91-.51*thrust+2.38*drive+2.16*breach,1.95-.78*bloom-4.46*thrust-1.87*drive-1.27*breach)
+					*A(-.23*thrust+.11*drive,.082*sin(6*sec),-.064-.48*pulse(sec,.026,.29,.35,.72))
+				hip=hip:Lerp(lowHip,folded)
+				chest=chest:Lerp(lowChest,folded)
+				h=h:Lerp(lowHead,folded)
+				local load=wind*.51+blow
+				hip*=CF(.24*load,-.48*blow,.11*blow)*A(-.23*blow,0,-.11*load)
+				chest*=CF(.54*load,-1.15*blow,-1.08*blow)*A(-.73*blow,.27*load,-.52*wind+.2*blow)
+				sternum=chest.Position
+				h*=CF(.83*load,-1.93*blow+.07*spring,-2.14*blow)*A(.16*spring-.59*blow,.31*load,-.51*wind)
+			end
+			faceTarget=h.Position
+			local pelvis=hip.Position
+			if pale then
+				thorax(hip,chest,h)
+			else
+				oval(hip*CF(0,-.013,.018),V(1.219,.457,.65),skin)
+				oval(hip*CF(.012,.153,.015),V(.796,.634,.628),skin)
+				rod(hip*V(0,.71,.041),hip*V(0,.028,-.034),.458,.52,skin)
+				for s=-1,1,2 do
+					rod(hip*V(.04*s,.494,.014),hip*V(.484*s,-.073,-.03),.293,.429,skin)
+					rod(hip*V(.04*s,.52,-.122),hip*V(.361*s,-.072,-.261),.109,.117,skin)
+				end
+				oval(chest*CF(0,.04,.018)*A(-.07,0,.03),V(1.251,.894,.964),skin)
+				oval(chest*CF(0,-.232,.008)*A(.08,0,-.079),V(.927,.804,.783),skin)
+				oval(chest*CF(0,-.48,.02),V(.625,.713,.564),tar)
+				wire(pelvis,sternum,.259,tar)
+				rod(pelvis:Lerp(sternum,.154),sternum,.34,.344,skin)
+				local spine=unit(sternum-pelvis,Y)
+				for j=1,7 do
+					local ctr=pelvis:Lerp(sternum,.267+.043*j)
+					local width=.347+.018*sin(j*.95)
+					local rot=CFrame.fromMatrix(ctr,tangent(chest.RightVector,spine),spine)
+					oval(rot,V(width,.071,width*.95),j%3==0 and tar or vein)
+					oval(rot*CF(0,0,.154),V(.112,.118,.121),skin)
+				end
+				local loop=pelvis:Lerp(sternum,.397)+chest.RightVector*.452+chest.ZVector*.006
+				local tether=hip*V(.39,.009,-.071)
+				local mid=loop:Lerp(chest*V(.156,-.47,-.06),.46)-chest.RightVector*.04
+				wire(tether,loop,.036,tar)
+				wire(loop,mid,.068,tar)
+				rod(mid,chest*V(.15,-.4,-.073),.114,.083,skin)
+				oval(CF(loop),V(.093,.1,.11),skin)
+				local rib=chest*V(.501,-.36,.04)
+				wire(chest*V(.358,-.15,.122),rib,.045,tar)
+				wire(rib,chest*V(.226,-.435,-.097),.038,tar)
+				for s=-1,1,2 do
+					rod(chest*V(s*.631,.017,.106),chest*V(s*.14,-.159,.46),.082,.071,skin)
+					rod(chest*V(s*.332,-.273,.327),chest*V(s*.048,-.621,.218),.074,.089,tar)
+					rod(hip*V(.066*s,.587,.094),hip*V(.401*s,.017,.214),.118,.114,skin)
+				end
+				local n0,n1=chest*V(0,.209,0),h*V(0,-.223,.092)
+				wire(n0,n1,.437,tar)
+				rod(n0-.123*chest.UpVector,n1,.487,.484,skin)
+				for s=-1,1,2 do
+					rod(n0+chest.RightVector*(s*.19)+chest.ZVector*.137,h*V(.163*s,-.269,.217),.072,.084,skin)
+				end
+				rod(chest*V(.04,.053,.204),n0:Lerp(n1,.52),.534,.475,skin)
+			end
+			head(h,clamp(max(openJaw,hook,voice,tear,grab*.41,spring),0,1))
+			local mark=a.grip and a.grip.Position or a.point or a.chosen and a.chosen.part.Position
+			local focus=mark and basis:PointToObjectSpace(mark)/size or V(0,.65,-6.7)
+			for i,s in ipairs({-1,1}) do
+				local cycle=ph+(s==1 and pi or 0)
+				local j=sin(cycle)*pace
+				local start=hip*V(s*(pale and .348 or .479),-.094,.01)
+				local foot,knee
+				if pale then
+					local u=(cycle/tau)%1
+					local gait=stepTip(i,s,u,dt,run,upright,low)
+					foot=gait
+					knee=segment(start,foot,V(s*(.066+.152*upright),.042,-1),2.406,3.181)
+					if low>.0001 then
+						local toe,lift,tuck=claw(i,s,cycle,false,low,flat,dt)
+						local pole=V(s*mix(1.19,1.36,flat),.155+.36*flat+.295*tuck,-1.048-.49*lift)
+						local foldKnee=hinge(start,toe,pole,2.406,3.181)
+						foot=foot:Lerp(toe,low)
+						knee=knee:Lerp(foldKnee,low)
+					else
+						feet[20+i]=nil
+					end
+				if id=="Slash" and low<.95 then
+					local plantWeight=pulse(t,0,a.contact,a.release+.03,a.durA)*(1-low)
+					local lead=(a.step==3 or s==(a.step==2 and -1 or 1))
+					local restPos=V(s*(lead and .85 or .7),.051,lead and -1.84 or .57)
+					foot=foot:Lerp(restPos,plantWeight)+Y*(.37*sin(pi*plantWeight)*(lead and 1 or .24))
+					knee=knee:Lerp(segment(start,foot,V(s*.72,.16,-1),2.406,3.181),plantWeight)
+				end
+			else
+					foot=plant(i,V(s*(.883+low*.57-.31*pace),0,.075+.098*s+low*.53),cycle,1.59,1.06,dt)
+					knee=segment(start,foot,V((.22+.58*walk)*s,.08,-1),2.75,2.89)
+				end
+				if not pale then
+					knee=knee:Lerp(start+V(s*.38,-.785+.194*j,2.54),flat)
+				foot=foot:Lerp(V(s*(1.12+.32*j),.18+.16*j,6.98+.23*abs(j)),flat)
+				end
+				knee=knee:Lerp(s==1 and V(.6,2.31,-1.61) or V(-.84,.85,-2.61),sitDown)
+				foot=foot:Lerp(s==1 and V(1.34,.045,-3.3) or V(-1.3,.04,-5.27),sitDown)
+				if s==1 then
+					knee=knee:Lerp(V(.68,4.24+kick,-2.5),stomp)
+					foot=foot:Lerp(V(focus.X+.11,.059+4.8*kick,focus.Z),stomp)
+				end
+				if pale and tvIn then
+					local free=ease(sec,3.64+.047*s,4.673+.048*s)
+					local rise=ease(sec,4.42,5.214)
+					knee=V(s*(.55+.158*free),1.52-1.12*free+2.35*rise,3.07-4.17*free):Lerp(knee,ease(sec,4.71,5.392))
+					foot=V(s*.483,1.27,3.34):Lerp(foot,ease(sec,4.208+.05*s,4.942+.04*s))
+				elseif tvIn then
+					local pull=ease(sec,.68+.045*s,1.24+.07*s)
+					local kickout=pulse(sec,.75,1.12,1.26,1.66)
+					knee=knee:Lerp(V(s*(.55+.48*pull),1.57-1.15*pull+.73*tuck,3.24-4.25*pull),folded)
+					foot=foot:Lerp(V(s*(.71+.25*pull),.84-.77*pull+.66*kickout,3.64-2.93*pull),1-ease(sec,1.08,1.63))
+					knee+=V(.29*blow,-.16*blow,-.57*blow)
+				end
+				if id=="Devour" then
+					local kneel=pulse(t,1.33,1.73,3.05,3.53)
+					local recoil=pulse(t,3.12,3.37,3.49,3.87)
+					if s==-1 then
+						knee=knee:Lerp(V(-.83,.24,-.31),kneel)
+						foot=foot:Lerp(V(-1.07,.08,2.51),kneel)
+					else
+						knee=knee:Lerp(V(.61,3.46,-2.16),kneel):Lerp(V(.92,4.32,-2.16),recoil)
+						foot=foot:Lerp(V(1.11,.07,-1.41),kneel):Lerp(V(1.06,1.66,-1.17),recoil)
+					end
+				end
+				if pale then
+					sinew(start,knee,.306,true)
+					shin(knee,foot,.227)
+				else
+					local thigh=unit(knee-start,-Y)
+					local out=tangent(hip.RightVector*s,thigh)
+					rod(start-thigh*.13,start:Lerp(knee,.37),.348,.341,skin)
+					oval(CF(start)*hip.Rotation,V(.356,.365,.442),tar)
+					wire(start,knee,.146,tar)
+					rod(start,start:Lerp(knee,.87),.222,.238,skin)
+					for k=1,3 do
+						local base=start+thigh*(k*.334-.341)
+						local r=k==1 and .333 or .389-.021*k
+						local v=base+out*(k==1 and .233 or .302)-thigh*(k==1 and .241 or .104)
+						rod(base-thigh*.093,base+thigh*.145,r,r+.018,skin)
+						rod(base,v:Lerp(base,.229),.166,.177,tar)
+						needle(base+out*.086,v,.124,tar)
+						if k>1 then
+							rod(base,base-out*.236-thigh*.064,.14,.132,tar)
+						end
+					end
+					oval(CF(knee),V(.159,.212,.152),tar)
+					needle(knee,foot,.137,tar,s==1)
+				end
+				local shldr=chest*V(s*(pale and .915 or .94),pale and .04-.073*s or -.048+.036*s,.02)
+				if pale then
+					rod(sternum,shldr,.285,.316,tar)
+					rod(sternum:Lerp(shldr,.64),shldr,.198,.204,rosewood)
+					oval(CF(shldr)*chest.Rotation,V(.281,.306,.288),RGB(93,56,50),clay)
+					oval(CF(shldr)*chest.Rotation*CF(.025*s,.012,-.109),V(.155,.168,.069),skin,clay)
+				else
+					local clavicle=sternum:Lerp(shldr,.705)+chest.UpVector*.014
+					wire(sternum,shldr,.222,skin)
+					rod(sternum,clavicle,.365,.386,skin)
+					rod(sternum:Lerp(shldr,.38),shldr,.285,.289,skin)
+					oval(CF(shldr)*chest.Rotation,V(.223,.282,.242),skin)
+				end
+				local hand=not pale and plant(i+2,V(s*(3.52+.58*flat),0,-.74-1.11*low),cycle+pi,1.79,.94,dt) or O
+				local armP=cos(cycle-.46)
+				local catch=pulse((cycle/tau)%1,.259,.53,.638,.917)
+				local swing=(s==-1 and 1 or .77)*walk
+				local restTip=V(s*(3.48-.152*s+.074*cos(clock+s)),.077+.081*(sin(clock*1.8+s)+1),-.3)
+				local stalkTip=V(s*(2.84+.99*catch+.22*armP),.048+1.31*catch+.6*max(0,armP)^2,-.28-3.14*armP+.52*catch)
+				local tip=restTip:Lerp(stalkTip,swing):Lerp(hand,low)
+				local elbow=shldr+V(s*(.564-.051*s),-2.139,.083)
+				local drawn=shldr+V(s*(1.12+.72*catch),-1.6+1.39*catch,1.08+1.07*catch-.61*armP)
+				elbow=elbow:Lerp(drawn,swing)
+				elbow=elbow:Lerp(shldr+V(s*1.24,1.68+.46*j,-.49-.74*j),low)
+				elbow=elbow:Lerp(shldr+V(s*1.11,2.27+.18*j,.52-j),flat)
+				elbow=elbow:Lerp(V(s*1.41,.63,-1.12),sitDown)
+				tip=tip:Lerp(V(s*1.83,.026,-6.58),sitDown)
+				local wristOffset=O
+				if pale then
+					local joint,wrist,blade=armPath(s,shldr,cycle,upright,run)
+					if low>.0001 then
+						local braced,palm,point=crawlArm(i,s,cycle,shldr,low,flat,dt)
+						joint=joint:Lerp(braced,low)
+						wrist=wrist:Lerp(palm,low)
+						blade=blade:Lerp(point,low)
+					else
+						feet[22+i]=nil
+					end
+					tip=blade:Lerp(V(s*1.46,.058,-6.66),sitDown)
+					elbow=joint:Lerp(V(.917*s,1.025,-1.774),sitDown)
+					wristOffset=(wrist-joint:Lerp(blade,.326))*(1-sitDown)
+				end
+				local pierce=s==1 and stab or 0
+				local cut=(a.step==3 or s==(a.step==2 and -1 or 1)) and strike or 0
+				local pin=focus+V(s*.36,-.35,-.61)
+				local slashEnd=focus+V(s*.28,-.38,-.64)
+				tip=tip:Lerp(V(s*4.1,7.1,1.9):Lerp(slashEnd,slice),cut)
+				tip=tip:Lerp(focus+unit(focus-shldr,-Z)*1.12,pierce)
+				tip=tip:Lerp(V(s*1.18,7.5,2.53),reel):Lerp(pin,grab):Lerp(V(s*5.96,6.42,-2.16),tear)
+				if id=="Devour" then
+					local releaseToss=pulse(t,.98,1.175,1.25,1.57)
+					tip=tip:Lerp(V(.44*s,11.02,-.88),releaseToss)
+					tip+=V(.08*s,.119,-.21)*sin(t*16)*pulse(t,1.8,2,2.96,3.1)
+				end
+				tip=tip:Lerp(V(1.13*s,1.41,-7.76),lunge)
+				tip=tip:Lerp(V(2.81*s,4.1,3.3),stomp):Lerp(focus+V(.34*s,-.18,-.34),crush)
+				local weight=max(pierce,grab,cut,lunge,tear,stomp,reel)
+				local pole=V(.51*s,.97,.56):Lerp(V(.65*s,-1,.86),max(grab,stomp,pierce))
+				elbow=elbow:Lerp(segment(shldr,tip,pole,2.26,5.71),weight)
+				if id=="Hook" or id=="Rend" then
+					local split=id=="Rend"
+					local other=s>0 and a.other
+					local grip=other and a.grip2 or a.grip
+					local goal=(a.chosen and a.chosen.part.Position) or (pos+a.dir*12+Y*3)
+					local rel=basis:PointToObjectSpace(grip and grip.Position or goal)/size
+					local pull=pulse(t,0,.19,.2,split and .44 or .32)
+					local point
+					if split then
+						point=rel+V(s*(a.other and .11 or .24),s*.1,-.28)
+						point=point:Lerp(V(6.6*s,5.84-stance*2,-2.16),ease(t,1.57,1.86))
+					elseif s>0 then
+						point=rel+V(0,.29,-.16)
+					else
+						point=V(-4.4,2.38+2.6*pull,2):Lerp(V(-2.05,.05,-4.43),ease(t,.86,1.24))
+					end
+					local strength=pulse(t,0,.21,a.durA-.55,a.durA)
+					point=point:Lerp(V(s*4.77,split and 7 or 2.56,2.94),pull)
+					tip=tip:Lerp(point,strength)
+					elbow=elbow:Lerp(segment(shldr,tip,V(s*.83,1,.43),2.26,5.71),strength)
+				end
+				if pale and tvIn then
+					local u=ease(sec,.03+.091*(s+1),.612+.236*(s+1))
+					local out=ease(sec,.64,3.42)
+					local step=pulse(sec,1.12+.43*s,1.732+.43*s,1.804+.43*s,2.469+.43*s)
+					local brace=ease(sec,3.564,4.713)
+					local rise=ease(sec,4.534+.036*s,5.548+.036*s)
+					local t0=V(s*.976,1.707,2.68)
+					local target=tvIn.chosen
+					local anchor=V(.07,1.16,-3.96)
+					if target and target.part.Parent and not tvIn.hit then
+						local d=tvIn.frame:PointToObjectSpace(target.part.Position)/size
+						if (d-anchor).Magnitude<1.938 then tvIn.contact=d end
+					end
+					local rake=pulse(sec,3.937,4.468,4.545,4.77)
+					local fixed=V(s*(2.482-.626*out),.052,-3.193-1.844*out+.464*s)+V(.296*s,.383,-.759)*step
+					local reach=t0:Lerp(fixed,u)+V(1.397*s,.316,-1.271)*sin(u*pi)
+					reach=reach:Lerp((tvIn.contact or anchor)+V(1.34*s,-1.126,-.222),rake)
+					reach=V(reach.X,max(.038,reach.Y),reach.Z)
+					local joint=V(.92*s,1.442,2.26):Lerp(V((2.196+.18*step)*s,.228+.352*step,-.218-1.443*out),u)
+					joint=joint:Lerp(V(s*1.428,4.63,-1.18),brace)
+					tip=reach:Lerp(tip,rise)
+					elbow=joint:Lerp(elbow,rise)
+				elseif tvIn then
+					local reach=ease(sec,.035+.026*s,.46+.049*s)
+					local load=ease(sec,.56,1.035)
+					local brace=V(s*2.31,.031,-5.88+.34*s)
+					local foldedTip=V(.74*s,1.55,2.54)
+					local hooked=foldedTip:Lerp(brace,reach)+V(s*1.71,.69,-1.03)*sin(pi*reach)
+					local braceElbow=V(s*.92,1.38,2.57):Lerp(V(1.91*s,.231,-1.39),reach)
+					braceElbow+=V(.11*s*load,1.18*load,-.12*load)
+					tip=tip:Lerp(hooked,1-ease(sec,1.13,1.84))
+					elbow=elbow:Lerp(braceElbow,1-ease(sec,1.06,1.76))
+					if s==-1 then
+						local aimAt=V(-1.02,.12,-.57)
+						local prey=tvIn.chosen
+						if prey and prey.part.Parent and not tvIn.hit then
+							local rel=tvIn.frame:PointToObjectSpace(prey.part.Position)/size
+							if rel.Magnitude<3 then tvIn.aim=V(rel.X,.045,rel.Z) end
+						end
+						aimAt=tvIn.aim or aimAt
+						local lift=ease(sec,1.88,2.1)
+						local arc=ease(sec,2.08,2.332)
+						local down=ease(sec,2.262,2.372)
+						local relax=ease(sec,2.46,2.867)
+						local peak=V(-2.31,9.23,-.27)
+						local wrist=peak:Lerp(V(-1.65,5.18,-.82),down)
+						local sweep=V(-7.71,9.43,-.65):Lerp(V(-.2,5.14,-4.75),arc)+V(0,2.86*sin(arc*pi),0)
+						local tipTarget=sweep:Lerp(aimAt,down)
+						elbow=elbow:Lerp(wrist,lift*(1-relax))
+						tip=tip:Lerp(tipTarget,lift*(1-relax))
+					else
+						tip+=V(1.16*wind,1.03*wind,-.57*blow)
+						elbow+=V(.39*wind,0,-1.02*blow)
+					end
+				end
+				if pale then
+					local wrist=elbow:Lerp(tip,.326)+wristOffset*ease(sec,4.534,5.548)
+					if not tvIn and id then
+						elbow,wrist,tip=huntingArm(a,s,shldr,elbow,wrist,tip,focus,low)
+					end
+					sinew(shldr,elbow,.203,false)
+					local blade=forearm(elbow,wrist,tip,s)
+					trail(blade,s,tvIn~=nil and sec>4.21 and sec<4.64)
+					-- The spurs close around the torso, then uncurl on release.
+					local grasp=pinning and s*(a.mirror or 1)<0 and pulse(t,.105,.376,a.prey and 1.954 or .397,a.prey and 2.249 or .75) or 0
+					local axis=unit(tip-wrist,-Y)
+					for j=-1,1 do
+						local span=V(.36*s,.31*j,.33*j)*grasp
+						local knuckle=tip+span+axis*(.098+.17*grasp)
+						local nail=tip+V(-.428*s,.22*j,-.29)*grasp+axis*.133
+						wire(tip,knuckle,.031+.032*grasp,umber)
+						wire(knuckle,nail,.019+.016*grasp,tar)
+					end
+				else
+					local elbowDir=unit(elbow-shldr,-Y)
+					local joint=shldr:Lerp(elbow,.178)-chest.RightVector*(.061*s)
+					rod(shldr-elbowDir*.06,joint,.117,.127,tar)
+					wire(shldr,joint,.076,tar)
+					local normal=tangent(chest.RightVector,elbowDir)
+					for side=-1,1,2 do
+						local split=normal*.077*side+chest.LookVector*(.018*side*s)
+						local m1=joint:Lerp(elbow,.273)+split*.72
+						local m2=joint:Lerp(elbow,.56)+split
+						local m3=joint:Lerp(elbow,.836)+split*.624
+						wire(joint,m1,.041,tar)
+						wire(m1,m2,.047,tar)
+						wire(m2,m3,.046,tar)
+						wire(m3,elbow,.043,tar)
+					end
+					rod(elbow-elbowDir*.123,elbow+elbowDir*.099,.146,.119,tar)
+					trail(needle(elbow,tip,.09,tar,true),s,max(cut,pierce,tear,lunge)>.23 or (s==-1 and sec>2.11 and sec<2.39))
+				end
+				local point=rigCF*(tip*rigSize)
+				if s==1 then a.tip=point end
+				if not tvIn and clock<wetEnd and clock>=drip[s] and #fx<180 then
+					drip[s]=clock+rand(.28,.67)
+					local ground=cast(point+Y*.133,-Y*28)
+					if ground then
+						local drop=solid(map,"Drip",V(.107,.21,.107),CF(point),RGB(115,6,9),mat,"o")
+						local durA=math.sqrt(max(.08,point.Y-ground.Position.Y)/29)
+						effect(drop,durA+.06,function(_,age)
+							drop.CFrame=CF(point-Y*(29*min(age,durA)^2))
+							if age>=durA and drop.Transparency<1 then
+								drop.Transparency=1
+								stain(ground,rand(.16,.42),clock)
+							end
+						end)
+					end
+				end
+			end
+			local space=pale and tvIn and tvIn.film or world
+			space:BulkMoveTo(parts,poses,Enum.BulkMoveMode.FireCFrameChanged)
+		end
+	end
+	local function render(t,dt)
+		size=t.size or 1
+		basis=t.basis or CF()
+		pos=basis.Position
+		velocity=t.velocity or O
+		pace=t.pace or 0
+		stance=t.stance or 0
+		prone=t.prone or 0
+		rest=t.rest or 0
+		clock=t.clock
+		ph=t.ph or 0
+		voxEnd=t.voxEnd or 0
+		wetEnd=t.wetEnd or -1
+		act=t.act tvIn=t.tvIn crouch=t.crouch air=t.air
+		pose(dt)
+		return faceTarget
+	end
+	return render,parts,locks
+end
+local ROOT = "Orgonator_Local_314"
+local prior = gui:FindFirstChild(ROOT)
+if prior then
+	local off=prior:FindFirstChild("Shutdown")
+	if off and off:IsA("BindableFunction") then
+		-- An interrupted older copy may never have assigned OnInvoke.
+		task.spawn(function() pcall(function() off:Invoke() end) end)
+	end
+	if prior.Parent then prior:Destroy() end
+end
+local hub=make("ScreenGui",gui,{Name=ROOT,ResetOnSpawn=false,DisplayOrder=48,IgnoreGuiInset=true})
+local ctrl=make("InputContext",hub,{Name="MorphSwitch",Priority=2600,Sink=true,Enabled=true})
+local toggle=bind(ctrl,"Transform","M")
+local quit=make("BindableFunction",hub,{Name="Shutdown"})
+local current,alive,wanted=nil,true,false
+local function stop()
+	local s=current
+	current=nil
+	if s then
+		Run:UnbindFromRenderStep(ROOT)
+		for _,c in s.conns do c:Disconnect() end
+		if s.cleanup then s.cleanup() end
+		s.map:Destroy()
+		s.ui:Destroy()
+		s.actions:Destroy()
+	end
+end
+local fallFX="action_falling.ogg"
+local riseFX="action_get_up.mp3"
+local landFX="action_jump_land.mp3"
+local swimFX="action_swim.mp3"
+local function start(char,hum,root,kind)
+	local cfg=getConfig(kind)
+	stop()
+	local cam=workspace.CurrentCamera
+	if not cam or not char.Parent then error("Камера или персонаж ещё не готовы") end
+	local map=make("Folder",workspace,{Name=ROOT})
+	local model=make("Model",map,{Name=cfg.id})
+	local ui=make("Frame",hub,{Name="Interface",BackgroundTransparency=1,Size=UDim2.fromScale(1,1)})
+	local ctx=make("InputContext",hub,{Name="MorphActions",Priority=2050,Sink=true,Enabled=true})
+	local session={kind=kind,character=char,map=map,ui=ui,actions=ctx,conns={}}
+	current=session
+	local function on(event,func) table.insert(session.conns,event:Connect(func)) end
+	local rng=Random.new()
+	local function rand(a,b) return rng:NextNumber(a,b) end
+	local saved={kind=cam.CameraType,sub=cam.CameraSubject,pose=cam.CFrame,focus=cam.Focus,fov=cam.FieldOfView,
+		mouse=UIS.MouseBehavior,icon=UIS.MouseIconEnabled}
+	local muted,actors,targets={},{},{}
+	local function vanish(m)
+		if muted[m] then return end
+		local data={}
+		for _,o in ipairs(m:GetDescendants()) do
+			if o:IsA("BasePart") or o:IsA("Decal") then data[o]=o.LocalTransparencyModifier end
+		end
+		muted[m]=data
+		for p in data do p.LocalTransparencyModifier=1 end
+	end
+	local function restore(m)
+		for p,v in pairs(muted[m] or {}) do if p.Parent then p.LocalTransparencyModifier=v end end
+		muted[m]=nil
+	end
+	local overlay=make("ColorCorrectionEffect",cam,{Name="MorphContrast",Saturation=-.2,Contrast=.08})
+	local hasPack,pack=pcall(function() return Starter:GetCoreGuiEnabled(Enum.CoreGuiType.Backpack) end)
+	session.cleanup=function()
+		for m in muted do restore(m) end
+		overlay:Destroy()
+		if cam.Parent then
+			if saved.sub and saved.sub.Parent then cam.CameraSubject=saved.sub end
+			cam.CameraType=saved.kind
+			cam.CFrame=saved.pose
+			cam.Focus=saved.focus
+			cam.FieldOfView=saved.fov
+		end
+		UIS.MouseBehavior=saved.mouse
+		UIS.MouseIconEnabled=saved.icon
+		if hasPack and pack then pcall(function() Starter:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack,true) end) end
+	end
+	if hasPack and pack then pcall(function() Starter:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack,false) end) end
+	vanish(char)
+	-- The user's two source props stay untouched in Edit. Hide their local duplicates until reset.
+	local propRig=workspace:FindFirstChild("SpringTrap RIG")
+	local propAxe=workspace:FindFirstChild("Fire Axe")
+	if propRig and propRig:FindFirstChild("SpringHead",true) then vanish(propRig) else propRig=nil end
+	if propAxe and propAxe:IsA("MeshPart") and propAxe.MeshId:find("584242807",1,true) then
+		muted[propAxe]={[propAxe]=propAxe.LocalTransparencyModifier}
+		propAxe.LocalTransparencyModifier=1
+	else propAxe=nil end
+	on(char.DescendantAdded,function(o)
+		if muted[char] and muted[char][o]==nil and (o:IsA("BasePart") or o:IsA("Decal")) then
+			muted[char][o]=o.LocalTransparencyModifier
+			o.LocalTransparencyModifier=1
+		end
+	end)
+	on(hub.AncestryChanged,function()
+		if not hub:IsDescendantOf(gui) and current==session then stop() end
+	end)
+	on(hum.Died,function() if current==session then stop() end end)
+	local rp=RaycastParams.new()
+	rp.FilterType=Enum.RaycastFilterType.Exclude
+	rp.RespectCanCollide=true
+	rp.IgnoreWater=true
+	local function filter()
+		local list={map,char}
+		if propRig then table.insert(list,propRig) end
+		if propAxe then table.insert(list,propAxe) end
+		for h in actors do if h.Parent then table.insert(list,h.Parent) end end
+		rp.FilterDescendantsInstances=list
+	end
+	local dirty=true
+	local function track(o)
+		if o:IsA("Humanoid") and o~=hum and o.Parent and o.Parent:IsA("Model")
+			and o.Parent~=propRig and not o:IsDescendantOf(map) then
+			actors[o]=true
+			dirty=true
+		end
+	end
+	for _,o in ipairs(workspace:GetDescendants()) do track(o) end
+	on(workspace.DescendantAdded,track)
+	on(workspace.DescendantRemoving,function(o) if actors[o] then actors[o]=nil dirty=true end end)
+	filter()
+	local function cast(p,d) return workspace:Raycast(p,d,rp) end
+	local contact=cast(root.Position+Y*.6,-Y*24)
+	local pos=retainedPosition or (contact and contact.Position or root.Position-Y*3)
+	retainedPosition=nil
+	local up=Y
+	local view=tangent(cam.CFrame.LookVector,Y)
+	local facing=view
+	local basis=frame(pos,facing,up)
+	local heading=view
+	local size=cfg.size
+	local crawl,prone,running=false,0,false
+	local tvIn,voxEnd=nil,0
+	local autoIntro=cfg.Intro
+	local stance,rest,pace,ph,clock,noise,shake=0,0,0,0,0,0,0
+	local velocity,air,flight,airTime=O,not contact,O,0
+	local guideUntil=0
+	local crouch,sit,orbit=false,false,false
+	local lastSafe=pos
+	session.where=function() return air and lastSafe or pos end
+	local act
+	local times,keys,training,fx={},{},{},{}
+	local combo,lastHit=0,-5
+	local tint=RGB(101,9,16)
+	local tree=kind==10 and {low=false,flux=0,laugh=-20,mouth=pos,height=0} or nil
+	local hug=kind==9 and {low=false,flux=0} or nil
+	local boil=kind==8 and {low=false,flux=0} or nil
+	local day=kind==7 and {small=cfg.DaySmall,feet={},low=false} or nil
+	if day then
+		session.where=function()
+			if not cast(pos+Y*6,-Y*24) then return contact and contact.Position or root.Position-Y*3 end
+			return pos
+		end
+	end
+	local function sound(id,vol,speed,style)
+		if not cfg.Sound then return end
+		local src=make("Sound",map,{Name=cfg.id.."_"..(style or "Foley"),SoundId="rbxasset://sounds/"..id,Volume=vol,PlaybackSpeed=speed})
+		if style then
+			make("EqualizerSoundEffect",src,{LowGain=style=="glass" and -15 or 3,MidGain=-2,HighGain=style=="glass" and 7 or -4})
+			make("ReverbSoundEffect",src,{DecayTime=style=="voice" and 2.4 or 1.16,Density=.7,Diffusion=.84,WetLevel=-10,DryLevel=-1})
+			if style=="voice" then
+				make("DistortionSoundEffect",src,{Level=.35})
+				make("EchoSoundEffect",src,{Delay=.159,Feedback=.32,WetLevel=-10})
+			end
+		end
+		src:Play()
+		Debris:AddItem(src,style=="glass" and max(7,cfg.TVDelay+1) or 5)
+		return src
+	end
+	local stepBank={}
+	local ring
+	local footIndex={0,0}
+	if cfg.MetalVolume>0 then
+		for i=1,4 do
+			local id=i%2==1 and "9118240078" or "9118242144"
+			local soundPart=make("Sound",map,{Name="DampedSteel",SoundId="rbxassetid://"..id,Volume=0})
+			make("EqualizerSoundEffect",soundPart,{LowGain=1.3,MidGain=-2,HighGain=-11.5})
+			make("ReverbSoundEffect",soundPart,{DecayTime=.52,Density=.84,Diffusion=.9,DryLevel=-1,WetLevel=-15.5})
+			stepBank[i]=soundPart
+		end
+	end
+	if stepBank[1] then
+		ring=make("Sound",map,{Name="SteelFriction",SoundId="rbxassetid://9116673678",Volume=0})
+		make("EqualizerSoundEffect",ring,{LowGain=-10,MidGain=-2,HighGain=-8})
+	end
+	session.audio=function(enabled)
+		cfg.Sound=enabled
+		if day and day.mute then day.mute(enabled) end
+		for _,src in ipairs(map:GetChildren()) do
+			if src:IsA("Sound") and not enabled then src:Stop() end
+		end
+	end
+	local function footfall(i)
+		if not cfg.Sound then return end
+		if (kind==1 or kind==3) and i<=2 and stance<.61 then sound(landFX,.16,.52,"body") end
+		if not stepBank[1] then return end
+		local side=(i-1)%2+1
+		footIndex[side]=1-footIndex[side]
+		local src=stepBank[side+footIndex[side]*2]
+		local gain=cfg.MetalVolume*(i>2 and .24 or side==1 and 1 or .82)*(stance>.6 and .76 or 1)
+		if src.IsLoaded then
+			src:Stop()
+			src.PlaybackSpeed=(side==1 and .728 or .825)*rand(.962,1.043)*(i>2 and 1.21 or 1)
+			src.Volume=gain
+			src.TimePosition=.008
+			src:Play()
+		else
+			sound(landFX,gain*.53,.57,"body")
+		end
+		if i<=2 and ring and ring.IsLoaded then
+			ring:Stop()
+			ring.Volume=gain*(i==1 and .39 or .265)
+			ring.PlaybackSpeed=rand(.76,.895)
+			ring.TimePosition=.028
+			ring:Play()
+		end
+	end
+	local function call(talk)
+		voxEnd=clock+(talk and 1.4 or 2.19)
+		if kind==5 then
+			local beats=talk and {{0,.55},{.187,.68},{.409,.42},{.85,.56},{1.03,.47},{1.32,.354}} or {{0,.284},{.313,.379},{.548,.52},{.738,.393},{1.117,.261},{1.68,.22}}
+			voxEnd=clock+(talk and 1.77 or 2.45)
+			for i,note in beats do
+				task.delay(note[1],function()
+					if current~=session then return end
+					local speed=note[2]
+					local src=sound(talk and riseFX or fallFX,talk and .19 or .136,speed,"voice")
+					if src then
+						game:GetService("TweenService"):Create(src,TweenInfo.new(talk and .26 or .62),{PlaybackSpeed=speed*.71,Volume=.008}):Play()
+					end
+					sound("action_jump.mp3",i%2==0 and .118 or .085,speed*.814,"voice")
+				end)
+			end
+			return
+		end
+		local notes=talk and {.63,.82,.52,.71,.43} or {.31,.42,.49}
+		for i,speed in notes do
+			task.delay((i-1)*(talk and .226 or .36),function()
+				if current~=session then return end
+				sound(talk and riseFX or fallFX,talk and .23 or .19,speed,"voice")
+				sound("action_jump.mp3",.16,speed*.73,"voice")
+			end)
+		end
+	end
+	local function impact(big)
+		shake=max(shake,big and 1.23 or .38)
+		noise=max(noise,big and .63 or .19)
+		sound(landFX,big and .56 or .31,big and .45 or .78,"body")
+		if big then sound("impact_explosion_03.mp3",.29,.58,"body") end
+	end
+	local function effect(p,life,run)
+		fx[#fx+1]={p=p,life=life,t=0,run=run}
+	end
+	local function shards(at,normal,count,color)
+		for i=1,count do
+			local vel=normal*rand(3,14)+V(rand(-9,9),rand(-6,8),rand(-9,9))
+			local sz=V(rand(.035,.12),rand(.03,.14),rand(.18,1))
+			local p=solid(map,"Splinter",sz,CF(at),i%4==0 and black or color,i%4==0 and metal or neon,"w")
+			effect(p,rand(.25,.68),function(t,age)
+				local loc=at+vel*age-Y*18*age^2
+				p.CFrame=CFrame.lookAt(loc,loc+vel-Y*36*age)*A(0,0,age*8)
+				p.Transparency=t*t
+			end)
+		end
+	end
+	local function wave(ctr,normal,r,color,life)
+		local base=frame(ctr,tangent(-Z,normal),normal)
+		local n=28
+		for i=1,n do
+			local ang=i*tau/n
+			local p=solid(map,"Wave",V(1,.05,.06),base,color,neon)
+			effect(p,life,function(t)
+				local d=.4+r*(1-(1-t)^2)
+				p.CFrame=base*A(0,ang,0)*CF(0,.15+t*.26,-d)
+				p.Size=V(d*.216,.08*(1-t)+.014,.055)
+				p.Transparency=t
+			end)
+		end
+	end
+	local wetEnd=0
+	local stains,slot={},0
+	local drip={[-1]=0,[1]=0}
+	local function stain(contact,diameter,angle)
+		if not contact then return end
+		local n=contact.Normal
+		local cf=frame(contact.Position+n*rand(.014,.034),tangent(-Z,n),n)*A(0,angle,0)
+		local col=RGB(math.floor(rand(78,116)),5,13)
+		slot=slot%(tree and 68 or 138)+1
+		local item=stains[slot]
+		if not item then
+			local p=solid(map,"BloodPool",V(.08,.018,.08),cf,col,mat,"o")
+			p.CastShadow=false
+			item={part=p}
+			stains[slot]=item
+		end
+		local p=item.part
+		p.CFrame=cf p.Color=col p.Transparency=.04
+		p.Size=V(.07,.016,.07)
+		item.start=clock item.life=rand(16,23)
+		item.target=V(diameter*rand(.39,.84),.027,diameter)
+	end
+	local function dryBlood()
+		for _,item in stains do
+			if item.start then
+				local age=clock-item.start
+				if age<.91 then item.part.Size=item.target*max(.04,ease(age,0,.79)^.36)
+				elseif age>=item.life then item.part.Transparency=1 item.start=nil
+				elseif age>item.life-3 then item.part.Transparency=.04+.96*ease(age,item.life-3,item.life) end
+			end
+		end
+	end
+	local function spray(ctr,normal,power)
+		power=power or 1
+		wetEnd=clock+10
+		sound("impact_water.mp3",.39*power,rand(.67,.89),"body")
+		sound(swimFX,.29*power,rand(.98,1.42))
+		local floor=cast(ctr+Y*.42,-Y*(tree and 400 or 40))
+		if floor then
+			stain(floor,power*4.55,clock)
+			for i=1,7 do
+				local dir=V(cos(i*2.4),0,sin(i*2.4))
+				stain(cast(floor.Position+Y*2+dir*power*rand(.45,3.54),-Y*4),power*rand(.25,1.67),i)
+			end
+		end
+		local n=math.min(math.floor((tree and 13 or 23)*power),max(0,215-#fx))
+		for j=1,n do
+			local angle=j*2.39996+clock
+			local v=V(cos(angle),0,sin(angle))*rand(8,21)*power+normal*rand(11,26)*power
+			local w=(tree and rand(.069,.144) or rand(.11,.245))*power
+			local col=j%3==0 and RGB(190,12,16) or RGB(127,5,12)
+			local p=solid(map,"Blood",V(1.7*w,2.1*w,2*w),CF(ctr),col,mat,(tree or j%3==0) and "o" or nil)
+			p.CastShadow=false
+			local a=make("Attachment",p,{Position=X*w})
+			local b=make("Attachment",p,{Position=-X*w})
+			local tr=make("Trail",p,{Attachment0=a,Attachment1=b,FaceCamera=true,MinLength=.021,Lifetime=rand(.34,.58),
+				Color=ColorSequence.new(col,RGB(81,4,8)),Transparency=NumberSequence.new(.01,.83),WidthScale=NumberSequence.new(1,.09)})
+			local last=ctr
+			local done=false
+			effect(p,tree and 1.858 or 2.35,function(k,t)
+				if done then return end
+				local point=ctr+v*t-Y*(21*t*t)
+				local contact=cast(last,point-last)
+				if contact or t>1.75 then
+					done=true tr.Enabled=false p.Transparency=1
+					if contact then stain(contact,w*rand(2,5),angle) end
+				else
+					p.CFrame=CF(point)*A(angle+t*6,angle,t*4)
+					last=point
+				end
+			end)
+		end
+	end
+	local function panel(parent,name,x,y,w,h,color,alpha)
+		return make("Frame",parent,{Name=name,Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),
+			BorderSizePixel=0,BackgroundColor3=color or black,BackgroundTransparency=alpha or 0})
+	end
+	local paper,dim,ink=RGB(249,239,216),RGB(192,190,185),RGB(14,15,20)
+	local function label(parent,x,y,w,h,txt,size,col,align)
+		return make("TextLabel",parent,{Name="Label",Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),Text=txt,
+			TextColor3=col or paper,BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=size,
+			TextXAlignment=align or Enum.TextXAlignment.Center})
+	end
+	local function place(f,x,y,u,v)
+		f.AnchorPoint=Vector2.new(x,y)
+		f.Position=UDim2.new(x,u,y,v)
+	end
+	local left,right=Enum.TextXAlignment.Left,Enum.TextXAlignment.Right
+	local guide=label(ui,0,0,680,54,cfg.tip,13,paper)
+	guide.Visible=false guide.TextStrokeTransparency=.2
+	place(guide,.5,1,0,-18)
+	local list={{"Slash",.63},{"Lance",2.16},{"Devour",3.9},{"Stomp",2.85},{"Dash",1.94},{"Hook",2.4},{"Rend",3.1}}
+	local msg=label(ui,0,0,470,25,"",14,core)
+	msg.TextStrokeTransparency=.38 msg.Visible=false
+	place(msg,.5,1,0,-106)
+	local expires=0
+	local function notify(txt,time) msg.Text=txt expires=clock+(time or 1.65) end
+	local bands={}
+	for i=1,13 do
+		local bar=panel(ui,"Flicker",0,0,0,0,(i%3==0 and core or black),.94)
+		bar.Visible=false
+		bands[i]=bar
+	end
+	local function hud()
+		guide.Visible=clock<guideUntil
+		msg.Visible=clock<expires and not orbit and not guide.Visible
+		for i,p in bands do
+			p.Visible=noise>.1 and i<=noise*15
+			if p.Visible then
+				p.Size=UDim2.new(rand(.08,1.1),0,0,rand(1,6))
+				p.Position=UDim2.fromScale(rand(-.12,.73),rand(0,1))
+				p.BackgroundTransparency=1-.18*noise
+			end
+		end
+	end
+	local function practice(single,direction)
+		if air then notify("Поставь манекены с пола") return end
+		if not single then
+			for _,m in training do
+				local d=targets[m]
+				if d and d.body then d.body:Destroy() end
+				muted[m]=nil
+				targets[m]=nil
+				m:Destroy()
+			end
+			table.clear(training)
+		end
+		local dir=tangent(direction or ((day or boil or hug or tree) and facing or view),Y)
+		for i=1,(single and 1 or cfg.PracticeCount) do
+			local k=math.floor(i/2)*(i%2==0 and -1 or 1)
+			local p
+			if tree then
+				p=pos+dir*size*(3.25+abs(k)*.57)+dir:Cross(Y)*(k*size*1.41)
+			elseif (boil or hug) then
+				p=pos+dir*size*(3.52+abs(k)*.25)+dir:Cross(Y)*(k*size*1.632)
+			elseif day then
+				p=pos+dir*(math.min(2.42*size,640)+abs(k)*.122*size)+dir:Cross(Y)*(k*size*.715)
+			elseif kind==5 and single then
+				p=pos+dir*3.96*size
+			elseif kind==5 then
+				p=pos+dir*(11.94+abs(k)*.645)+dir:Cross(Y)*(k*6.92)
+			elseif kind==3 then
+			p=pos+dir*(single and 2.92*size or math.min(14.8,4.42*size)+abs(k)*.49*size)+dir:Cross(Y)*(single and 1.37*size or k*2.39*size)
+			elseif kind==6 then
+				p=pos+dir*size*3.905+dir:Cross(Y)*(k*size*3.085)
+			elseif kind==4 then
+				p=pos+dir*(4.15*size+abs(k)*1.3)+dir:Cross(Y)*(k*5.15)
+			elseif kind==1 then
+				p=pos+dir*(8.1*size+abs(k)*1.57)+dir:Cross(Y)*(k*5.25)
+			else
+			p=pos+dir*((single and .48*size or 12.3)+abs(k)*2)+dir:Cross(Y)*(single and -1.02*size or k*8.15)
+			end
+			local floor=day and cast(p+Y*max(8,size*.54),-Y*max(20,size*1.6)) or cast(p+Y*4,-Y*11)
+			if not floor and day and day.extension then floor=day.extension(p) end
+			if not floor or (not day and cast(pos+Y*2.7,p-pos)) then continue end
+			local m,waist,joints=trainee(1+(i-1)%3,floor.Position,dir)
+			m.Name=single and "ArrivalDummy" or "Dummy"..i
+			m.Parent=map
+			targets[m]={m=m,part=waist,hp=100,dummy=true,joints=joints,phase=i*2.293}
+			if single then return targets[m] end
+			table.insert(training,m)
+		end
+		if (boil or hug or tree) and #training>0 then return end
+		notify(#training==0 and "Нужно свободное место перед собой" or "Манекены готовы    /    X  поставить заново")
+	end
+	on(Run.PreSimulation,function()
+		if menuOpen then return end
+		for _,d in targets do
+			if not d.joints or d.body or not d.m.Parent then continue end
+			local j=d.joints
+			local t=clock*2.26+d.phase
+			local alarm=1-clamp(((pos-d.part.Position).Magnitude-3)/26,0,1)
+			local turn=clamp(d.part.CFrame:VectorToObjectSpace(unit(pos-d.part.Position,-Z)).X,-.65,.65)
+			if j.Neck then j.Neck.Transform=A(.26*alarm+.036*sin(t),-turn+.11*cos(.51*t),.057*cos(t*.62)) end
+			if j.Waist then j.Waist.Transform=A(.048*alarm+.035*cos(t),.077*sin(t*.71),.029*sin(t*.49)) end
+			for _,s in ipairs({"Left","Right"}) do
+				local sign=s=="Left" and -1 or 1
+				local arm,fore=j[s.."Shoulder"],j[s.."Elbow"]
+				if arm then arm.Transform=A(.13*alarm+.084*sin(t+sign),0,sign*(.095+alarm*.1)) end
+				if fore then fore.Transform=A(.195+.23*alarm+.109*cos(t+sign),0,0) end
+			end
+		end
+	end)
+	local function refresh()
+		if dirty then filter() dirty=false end
+		for h in actors do
+			local m=h.Parent
+			if not m or not m:IsA("Model") or m==char or h.Health<=0 then continue end
+			local p=h.RootPart or m:FindFirstChild("Torso") or m:FindFirstChild("UpperTorso")
+			if p and p:IsA("BasePart") and (p.Position-pos).Magnitude<=(day and 9*size or 90) and not targets[m] then
+				targets[m]={m=m,part=p,h=h,hp=100}
+			end
+		end
+		for m,d in targets do
+			if not m.Parent or not d.part.Parent or (d.h and (not actors[d.h] or d.h.Health<=0)) or
+				(not d.body and not d.dummy and (d.part.Position-pos).Magnitude>(day and 10*size or 115)) then
+				if d.body then d.body:Destroy() end
+				restore(m)
+				targets[m]=nil
+			end
+		end
+	end
+	local function copy(d)
+		if d.body then return end
+		local body=make("Model",map,{Name="Echo"})
+		local c=d.part.CFrame
+		d.skin={}
+		for _,p in ipairs(d.m:GetDescendants()) do
+			if not p:IsA("BasePart") or p.Transparency>=.995 or #d.skin>=52 or p.Size.Magnitude>24 then continue end
+			local ok,q=pcall(function() return p:Clone() end)
+			if not ok or not q then continue end
+			for _,kid in ipairs(q:GetChildren()) do
+				if not (kid:IsA("DataModelMesh") or kid:IsA("Decal") or kid:IsA("SurfaceAppearance") or kid:IsA("FaceControls")) then kid:Destroy()
+				else kid:ClearAllChildren() end
+			end
+			q.Anchored=true q.CanCollide=false q.CanQuery=false q.CanTouch=false q.LocalTransparencyModifier=0
+			q.Parent=body
+			local offset=c:ToObjectSpace(p.CFrame)
+			local id=p.Name
+			local limb=(id:find("Arm") or id:find("Hand") or id:find("Cuff")) and 1
+				or (id:find("Leg") or id:find("Foot") or id:find("Sole")) and 2 or 0
+			local sign=id:find("Left") and -1 or id:find("Right") and 1 or 0
+			table.insert(d.skin,{q,offset,p.Transparency,rand(-1,1),offset.Position.X,limb*sign})
+		end
+		vanish(d.m)
+		d.body=body
+		d.cf=c
+	end
+	local function release(d)
+		if d.body then d.body:Destroy() end
+		d.day=nil d.body=nil d.skin=nil d.mode=nil d.endPose=nil d.kick=nil d.bleed=nil d.nextDrop=nil
+		restore(d.m)
+	end
+	local function nearby(reach,dot,forward,all)
+		local pick,best,found=nil,math.huge,{}
+		local eye=pos+up*(tree and (tree.height+2.7*size) or mix(3.35,1.3,stance))
+		for _,d in targets do
+			if d.hp<=0 or not d.part.Parent or d.mode=="held" then continue end
+			local diff=d.part.Position-eye
+			local l=diff.Magnitude
+			local aim=unit(diff,forward):Dot(forward)
+			if l>reach or (aim<dot and l>3.1) or cast(eye,diff) then continue end
+			if all then table.insert(found,d) if #found>=14 then break end
+			else
+				local score=l*.3+(1-aim)*14
+				if score<best then best=score pick=d end
+			end
+		end
+		if all then return found end
+		return pick
+	end
+	local function jets(at,dir,side,style)
+		local crush=style=="finish"
+		local heavy=style=="slam" or style=="cross"
+		local puncture=style=="hook"
+		local lat=unit(dir:Cross(Y),X)*side
+		local total=crush and 54 or heavy and 31 or puncture and 11 or 21
+		local big=crush and 13 or heavy and 6 or puncture and 2 or 4
+		local scale=clamp(size/2.35,.42,1.21)
+		wetEnd=clock+(crush and 14 or 8)
+		shake=max(shake,crush and 1.48 or heavy and 1.063 or puncture and .433 or .736)
+		noise=max(noise,crush and .63 or .19)
+		sound("impact_water.mp3",puncture and .174 or .406,crush and .689 or rand(.87,1.16),"body")
+		sound(landFX,puncture and .26 or .51,crush and .391 or heavy and .451 or .655,"body")
+		if heavy or crush then sound("impact_explosion_03.mp3",crush and .29 or .168,.58,"body") end
+		local ground=cast(at+Y*.64,-Y*43)
+		if ground then
+			stain(ground,scale*(crush and 6.62 or heavy and 4.93 or puncture and 1.31 or 3.34),clock)
+		end
+		for i=1,min(total,max(0,176-#fx)) do
+			local long=i<=big
+			local angle=i*2.399963+clock*.276
+			local rad=dir*cos(angle)+lat*sin(angle)
+			local width=(long and rand(.116,.206) or rand(.043,.136))*scale
+			local delay=long and (crush and rand(.066,.208) or rand(0,.067)) or rand(0,.098)
+			local across=crush and rand(10,22) or heavy and rand(8,18) or rand(4,12)
+			local rise=crush and rand(19,38) or heavy and rand(8,22) or puncture and rand(2,10) or rand(7,18)
+			local bias=crush and dir*2 or heavy and dir*4 or puncture and -dir*6 or (-lat*11+dir*6)
+			local vel=(rad*across+bias+Y*rise)*scale
+			if not long then vel*=rand(.45,1.14) end
+			local color=i%4==0 and RGB(173,12,16) or i%3==0 and RGB(89,3,11) or RGB(128,4,11)
+			local start=at+rad*.31
+			local drop=solid(map,"Spatter",V(width,width,width),CF(start),color,mat,"o")
+			drop.Transparency=1 drop.CastShadow=false
+			local stream
+			if long then
+				local u=make("Attachment",drop,{Position=X*width*.84})
+				local v=make("Attachment",drop,{Position=-X*width*.84})
+				stream=make("Trail",drop,{Enabled=false,Attachment0=u,Attachment1=v,FaceCamera=true,
+					Lifetime=crush and .489 or .233,MinLength=.021,Color=ColorSequence.new(color,RGB(63,1,7)),
+					Transparency=NumberSequence.new(.033,.836),WidthScale=NumberSequence.new(1,.052)})
+			end
+			local last,done=start,false
+			effect(drop,delay+2.189,function(_,age)
+				local t=age-delay
+				if done or t<0 then return end
+				local point=start+vel*t-Y*(24.5*t*t)
+				local step=point-last
+				local contact=step.Magnitude>.0001 and cast(last,step)
+				if contact or t>1.712 then
+					if contact then
+						stain(contact,width*(long and 8.67 or 4.442),angle)
+						if long and i%2==1 then
+							local n=contact.Normal
+							for j=1,3 do
+								local near=contact.Position+n*.29+tangent(rad,n)*width*j*2.16
+								stain(cast(near,-n*.68),width*(2.9-.48*j),angle+.392*j)
+							end
+						end
+					end
+					drop.Transparency=1
+					if stream then stream.Enabled=false end
+					done=true
+				else
+					local cf=along(last,point,Y)
+					drop.CFrame=cf
+					drop.Size=V(width*1.32,width*1.32,width*1.78+min(.841,step.Magnitude*.663))
+					drop.Transparency=0
+					if stream then stream.Enabled=true end
+					last=point
+				end
+			end)
+		end
+	end
+	local function scatter(d,origin,dir,side,finisher)
+		d.mode="burst" d.origin=origin d.cf=origin d.since=clock
+		local lat=unit(dir:Cross(Y),X)
+		local groups={}
+		for _,s in d.skin do
+			local v=s[2].Position
+			local id=({[-2]=4,[-1]=2,[1]=3,[2]=5})[s[6]] or (v.Y>1.08 and 1 or v.Y<-.88 and (v.X<0 and 4 or 5) or 6)
+			local g=groups[id]
+			if not g then
+				local arm=id==2 or id==3
+				local offset=id==1 and V(0,1.51,0) or arm and V(1.33*math.sign(v.X),-.224,0)
+					or id<6 and V(.51*math.sign(v.X),-1.81,0) or O
+				local base=origin*CF(offset)
+				local spread=id==1 and -.61*side or id==6 and .117*side or math.sign(v.X)
+				local push=dir*rand(3,10)+lat*(spread*rand(6,13)-side*(finisher and 1 or 5))
+				local height=id==1 and (finisher and 23 or 14) or arm and rand(9,15) or rand(4,9)
+				g={cf=base,spin=V(rand(3,8),rand(-6,5),spread*rand(3,8)),pivot=offset,
+					v=push*(finisher and 1.15 or .786)+Y*height,age=0,rest=false}
+				groups[id]=g
+			end
+			s.chunk=g
+			s.offset=CF(-g.pivot)*s[2]
+		end
+	end
+	local function fly(g,age)
+		if not g.rest and age>g.age then
+			local dt=age-g.age
+			g.age=age
+			local delta=g.v*dt-Y*(25*dt*dt)
+			local hitWall=cast(g.cf.Position,delta)
+			local rot=g.spin*dt
+			g.cf*=A(rot.X,rot.Y,rot.Z)
+			g.v-=Y*50*dt
+			if hitWall then
+				local n=hitWall.Normal
+				local q=hitWall.Position
+				g.cf=g.cf.Rotation+q+n*.445
+				g.v=(g.v-n*2*g.v:Dot(n))*.32
+				g.spin*=.48
+				if n.Y>.52 then
+					stain(hitWall,rand(.69,1.783),clock)
+					if g.bounced or g.v.Magnitude<3 then g.rest=true end
+					g.bounced=true
+				end
+			else g.cf+=delta end
+		end
+		return g.cf
+	end
+	local function hit(d,dmg,mode,dir)
+		if not d or not targets[d.m] or d.hp<=0 then return end
+		copy(d)
+		if (boil or hug or tree) then d.split=nil end
+		d.hp=max(0,d.hp-dmg)
+		d.mode=mode d.since=clock d.origin=d.cf
+		d.force=dir
+		if day or boil or hug or tree or kind==5 or (kind==3 and act and act.id=="Kick") or kind==6 then return end
+		if d.hp<=0 then
+			if mode~="held" then spray(d.cf.Position,up,1.12) else spray(d.cf.Position,up,.49) end
+		end
+		if d.hp>0 then spray(d.cf.Position,up,.42) end
+		impact(mode=="held" or d.hp==0)
+	end
+	local function echoes()
+		for _,d in targets do
+			if not d.body then continue end
+			local t=clock-d.since
+			local fade,bend=0,0
+			if (day or boil or hug or tree) and d.mode=="sky" then
+				bend=.61+.37*sin(t*16.1+(d.phase or 0))
+			elseif d.mode=="held" then
+				local holder=act or tvIn
+				if holder and (holder.prey==d or holder.other==d) then
+					d.cf=kind==1 and holder.grip or d.origin:Lerp((holder.other==d and holder.grip2 or holder.grip) or d.origin,ease(t,0,.09))
+					bend=kind==1 and (.086+.284*(1-ease(t,.32,.719))) or kind==5 and (.79+.31*sin(t*16)*math.exp(-t*1.76)-.3*ease(t,.51,.99)) or .86+sin(t*22)*.16
+				else
+					d.mode="fall" d.since=clock d.origin=d.cf
+				end
+			elseif d.hp>0 then
+				local dur=.42
+				if t>=dur then release(d) continue end
+				bend=sin(pi*(t/dur)^.55)
+				d.cf=d.origin:Lerp(d.part.CFrame,ease(t,0,dur))*CF(0,-.52*bend,.36*bend)*A(-.57*bend,.06*sin(t*34),0)
+			else
+				if (boil or hug or tree) and d.mode=="swallowed" then
+					fade=ease(t,0,.13)
+					d.cf=d.origin:Lerp(CF((boil or hug or tree).mouth or d.origin.Position)*d.origin.Rotation,.94)
+				elseif tree and d.mode=="drift" then
+					local u=ease(t,0,.84)
+					bend=.61-.44*u
+					d.cf=d.origin+(d.day or O)*u+Y*(1.72*sin(pi*u)-1.04*u)
+					fade=ease(t,.18,.79)
+				elseif d.mode=="pinned" then
+					bend=.083
+					fade=ease(t,2.1,2.87)
+					d.cf=d.origin+Y*(.121*sin(t*34)*math.exp(-t*8))
+				elseif d.mode=="burst" then
+					bend=1 fade=kind==5 and ease(t,2.77,3.674) or ease(t,1.42,2.25)
+				else
+					if not d.endPose then
+					local delta=unit(plane(d.force,Y),-Z)*(d.mode=="fall" and 9 or d.mode=="topple" and 2.67 or 3.5)
+						local wall=cast(d.origin.Position,delta)
+						if wall then delta=delta.Unit*max(0,wall.Distance-1.6) end
+						local goal=d.origin.Position+delta
+						local fl=cast(goal+Y*1.6,-Y*40)
+					local floorPos=fl and fl.Position+Y*.64 or goal-Y*7
+					d.endPose=CF(floorPos)*d.origin.Rotation*A(pi/2,0,.28)
+					if d.mode=="topple" then
+						d.endPose=CF(floorPos)*d.origin.Rotation*A(1.524,.022,.104)
+					end
+					end
+					local k=clamp(t/.63,0,1)
+				d.cf=d.origin:Lerp(d.endPose,k)+Y*(sin(k*pi)*(d.mode=="crush" and .14 or d.mode=="topple" and .643 or 2.65))
+					bend=1.1-.55*k
+					fade=ease(t,1.95,2.7)
+				end
+				if t>cfg.RespawnEcho then
+					d.hp=100 d.endPose=nil release(d) continue
+				end
+			end
+			if d.bleed and t<1.216 and t>=d.nextDrop and #fx<165 then
+				d.nextDrop=t+.111
+				local at=d.cf*d.bleed
+				local dir=d.cf.UpVector
+				local velocity=dir*(8.971-4*t)+Y*rand(1,3)+V(rand(-1.91,1.91),0,rand(-1.61,1.61))
+				local droplet=solid(map,"Blood",V(.107,.102,.32),CF(at),RGB(111,4,10),mat,"o")
+				local prev=at
+				effect(droplet,1.049,function(u,age)
+					if droplet.Transparency>=1 then return end
+					local p=at+velocity*age-Y*(20.2*age*age)
+					local hitFloor=cast(prev,p-prev)
+					if hitFloor then
+						droplet.Transparency=1
+						stain(hitFloor,rand(.236,.468),clock)
+					elseif (p-prev).Magnitude>.0001 then droplet.CFrame=CFrame.lookAt(p,prev) end
+					prev=p
+				end)
+			end
+			for _,s in d.skin do
+				local p,off=s[1],s[2]
+				local v=off.Position
+
+				if s.chunk then
+					p.CFrame=fly(s.chunk,t)*s.offset
+				elseif d.mode=="burst" then
+					local life=clamp(t/1.21,0,1)
+					local delta=V((s[4]*4+math.sign(v.X)*4.5)*life,abs(s[4])*4.75*sin(life*pi),5*s[4]*life)
+					if kind==3 and not d.kick and (p.Name=="Head" or p.Name=="Face") then delta+=Y*(13.7*sin(pi*life)) end
+					local loc=d.origin*(v+delta)
+					if (boil or hug or tree) and d.split then loc-=d.split*(v.Y>.16 and 1 or -1)*ease(life,0,.388) end
+					if (day or boil or hug or tree) and d.day then
+						local drift=d.day*life
+						loc+=drift+V(s[4]*life,abs(s[4])*sin(pi*life),math.sign(v.X)*life)*min(15,size*.18)
+					end
+					if kind==3 and d.kick then loc+=d.force*(life*13.4)+Y*4.3*sin(pi*life) end
+					if not s.floor then
+						local floor=cast(d.origin.Position+Y,-Y*(tree and 400 or 30))
+						s.floor=floor and floor.Position.Y+.41 or d.origin.Position.Y-2.4
+					end
+					local y=mix(loc.Y,s.floor,life*life)
+					p.CFrame=CF(loc.X,max(s.floor,y),loc.Z)*d.origin.Rotation*A(4.5*life,life*s[4]*7.3,s[4]*life*5.7)*off.Rotation
+				elseif s[6]~=0 then
+					local arm=abs(s[6])==1
+					local side=math.sign(s[6])
+					local pivot=V((arm and 1.21 or .51)*side,arm and .67 or -.89,0)
+					local swing=bend*((arm and .62 or .24)+.19*side+.13*sin(t*7+side))
+					local flop=bend*side*(arm and .485 or .158)
+					p.CFrame=d.cf*CF(pivot)*A(swing,0,flop)*CF(-pivot)*off
+				else
+					p.CFrame=d.cf*off
+				end
+				p.Transparency=mix(s[3],1,fade)
+			end
+		end
+	end
+	local feet={}
+	local function drop(jump)
+		flight=plane(velocity,Y)+Y*(jump and 34 or 0)
+		air=true airTime=0
+	end
+	local function trimWall(delta,height,gap)
+		if delta.Magnitude<.0001 then return delta,false end
+		local wall=cast(pos+Y*height,delta.Unit*(delta.Magnitude+gap))
+		if not wall or wall.Normal.Y>=.58 then return delta,false end
+		local normal=unit(plane(wall.Normal,Y),-delta.Unit)
+		local into=min(0,normal:Dot(delta))
+		return delta-normal*into,into<-.00001
+	end
+	local function move(dt,wish,sprint)
+		if tree then tree.fly(dt,wish,sprint) return end
+		if day then
+			local speed=(act and 0 or crouch and cfg.Crawl or sprint and cfg.Sprint or cfg.Walk)*size
+			velocity=velocity:Lerp(wish*speed,rate(dt,act and 4 or 1.53))
+			local delta=velocity*dt
+			delta=trimWall(delta,3.8*size,.84*size)
+			local dest=pos+delta
+			local floor=cast(dest+Y*size*.52,-Y*size*1.23)
+			if not floor and day.extension then floor=day.extension(dest) end
+			if floor and floor.Normal.Y>.47 then
+				pos=dest+Y*(floor.Position.Y-dest.Y)*rate(dt,5)
+				lastSafe=pos air=false
+				ph+=delta.Magnitude*tau/(size*2.72)
+			else velocity=O end
+			return
+		end
+		local style=act and act.id or ""
+		local dash=style=="Dash" and act.t<.31
+		local speed=crouch and cfg.Crawl or cfg.Walk
+		if sprint then speed=crouch and speed*1.4 or cfg.Sprint end
+		if kind~=2 and kind~=5 and act then speed=0 end
+		if style=="Skewer" then speed=0 end
+		if style=="Lance" or style=="Devour" or style=="Hook" or style=="Rend" or style=="Stomp" then speed*=.12 end
+		if style=="Slash" then speed*=kind==5 and .26 or .76 end
+		if sit and wish.Magnitude>.01 then sit=false end
+		if sit then speed=0 end
+		if not boil and not hug and kind~=5 and not sprint and not act and not crouch and not air then
+			speed*=1.025-.209*cos(2*ph-3.66)-.074*sin(ph)
+		end
+		if hug and act and act.glide then
+			velocity=act.dir*act.glide
+		elseif dash then velocity=act.dir*67
+		else velocity=velocity:Lerp(wish*speed,rate(dt,boil and 5.92 or 13)) end
+		if velocity.Magnitude<.05 then velocity=O end
+		local delta=velocity*dt
+		local prev=pos
+		if air then
+			airTime+=dt
+			flight=plane(flight,Y):Lerp(plane(velocity,Y),rate(dt,airTime<.16 and 2 or 6))+Y*(flight.Y-92*dt)
+			local across=plane(flight,Y)*dt
+			across=trimWall(across,1.3,1.1)
+			pos+=across
+			if flight.Y>0 and cast(pos+Y*1.1,Y*(flight.Y*dt+mix(5.5,1.8,stance))) then flight=plane(flight,Y) end
+			local floor=cast(pos+Y*.45,-Y*(max(0,-flight.Y*dt)+.52))
+			if floor and flight.Y<=0 and floor.Normal.Y>=.58 then
+				pos=floor.Position air=false velocity=plane(flight,Y)
+				if airTime>.24 then
+					impact(false) shards(pos,Y,9,tint) wave(pos,Y,3.8,tint,.28)
+				end
+				flight=O
+			else pos+=Y*(flight.Y*dt) end
+			if pos.Y<workspace.FallenPartsDestroyHeight+18 or airTime>5 then
+				pos=lastSafe velocity=O air=false flight=O noise=.5
+			end
+		else
+			local gap=crouch and 5.3 or 2.45
+			local blocked,upper
+			delta,blocked=trimWall(delta,crouch and .85 or 1.4,gap)
+			delta,upper=trimWall(delta,crouch and 1.95 or 5.25,gap)
+			if dash and (blocked or upper) then act.t=.32 velocity=O impact(true) end
+			local nextPoint=pos+delta
+			local down=cast(nextPoint+Y*1.31,-Y*3.2)
+			if down and down.Normal.Y>=.58 then pos=down.Position lastSafe=pos
+			elseif not down then pos=nextPoint drop(false)
+			else velocity=O end
+		end
+		if not air and hug then
+			local stride=mix(12.1,19.1,ease(velocity.Magnitude/size,8.5,16.3))
+			ph+=plane(pos-prev,Y).Magnitude*tau/(size*stride)
+		elseif not air and kind==5 then
+			local stride=mix(mix(6.26,9.12,ease(plane(velocity,Y).Magnitude,16,32)),mix(5.62,4.79,prone),stance)
+			ph+=plane(pos-prev,Y).Magnitude*tau/(max(.72,size)*stride)
+		elseif not air and kind==6 then
+			local stride=mix(6.42,10.48,ease(plane(velocity,Y).Magnitude,10,24))
+			ph+=plane(pos-prev,Y).Magnitude*tau/(max(.72,size)*(crouch and 5.34 or stride))
+		elseif not air then ph+=(pos-prev).Magnitude*(kind==4 and (crouch and .92 or .79) or (crouch and .985 or 1.055))/max(.72,size) end
+	end
+	local function detonate(tv,base,scale)
+		if not tv or not tv.Parent then return end
+		local ctr=base*V(0,1.42*scale,2.1*scale)
+		local floor=cast(ctr+Y*.5,-Y*scale*6)
+		local foot=floor and floor.Position or ctr-Y*1.42*scale
+		local S=scale
+		local ember=RGB(255,154,47)
+		local ice=RGB(173,209,255)
+		local flash=RGB(255,247,184)
+		local node=solid(map,"Blast",V(.1,.1,.1),CF(ctr),black,mat)
+		node.Transparency=1 node.CastShadow=false
+		local lamp=make("PointLight",node,{Color=flash,Brightness=12,Range=math.min(65,20.7*S)})
+		local function cloud(name,tex,count,life,col1,col2,v,gravity,r1,r2,opacity,glow)
+			local K=NumberSequenceKeypoint.new
+			local p=make("ParticleEmitter",node,{
+				Name=name,Enabled=false,Rate=0,Texture="rbxasset://textures/particles/"..tex,
+				Lifetime=NumberRange.new(life*.65,life),Speed=NumberRange.new(v*S*.39,v*S),
+				SpreadAngle=Vector2.new(83,83),RotSpeed=NumberRange.new(-125,125),
+				Drag=2.16,Acceleration=Y*gravity*S,LightEmission=glow,LightInfluence=0,Rotation=NumberRange.new(-180,180),
+				Color=ColorSequence.new(col1,col2),
+				Size=NumberSequence.new({K(0,r1*S),K(.38,r2*S),K(1,r2*1.23*S)}),
+				Transparency=NumberSequence.new({K(0,1-opacity),K(.35,1-opacity*.9),K(1,1)})
+			})
+			p:Emit(count)
+			return p
+		end
+		cloud("Soot","smoke_main.dds",48,2.39,RGB(63,55,49),RGB(84,84,89),15.4,1.83,1.3,5.63,.37,0)
+		cloud("Fire","fire_main.dds",64,.99,flash,RGB(255,65,6),15.4,-1,1.73,5.49,.97,.86)
+		cloud("Flame","smoke_main.dds",39,.69,flash,RGB(255,81,4),13.9,-1,2.25,4.98,.89,.97)
+		cloud("Cinders","fire_sparks_main.dds",53,1.72,flash,ember,31,-10,.97,1.85,.98,1)
+		cloud("Soft sparks","sparkles_main.dds",57,1.85,ice,RGB(122,145,255),33,-6,.94,1.45,.93,1)
+		effect(node,2.37,function(k,t)
+			lamp.Brightness=(13*(1-ease(t,0,.24))+4.6*pulse(t,.17,.24,.31,.83))
+			lamp.Color=flash:Lerp(ember,ease(t,.06,.24))
+		end)
+		local heat=solid(map,"Flash",V(.1,.1,.1),CF(ctr),flash,neon,"o")
+		effect(heat,.36,function(k,t)
+			local width=(3.22+7.59*ease(k,0,.48))*S
+			heat.Size=V(width,width*.82,width)
+			heat.Color=flash:Lerp(ember,ease(k,.25,.89))
+			heat.Transparency=.085+.915*ease(k,.19,1)
+		end)
+		local axis=floor and floor.Normal or Y
+		wave(foot,axis,S*16.5,RGB(70,53,43),.48)
+		wave(foot,axis,S*12.18,flash,.32)
+		if floor then
+			local mark=solid(map,"Scorch",V(6.91,.013,6.17)*S,frame(foot+axis*.026,tangent(-Z,axis),axis),RGB(28,22,25),mat,"o")
+			mark.CastShadow=false
+			effect(mark,5.4,function(k) mark.Transparency=.42+.58*ease(k,.37,1) end)
+		end
+		local function fling(p,dir,speed,glowing)
+			local v=dir*(speed*S)
+			local cf=p.CFrame
+			local loc=cf.Position
+			local spin=V(rand(-9,9),rand(-12,12),rand(-9,9))
+			local prev=0
+			local bounces=0
+			local settle=false
+			local radius=math.min(p.Size.X,p.Size.Y,p.Size.Z)*.47
+			local lifetime=glowing and rand(.55,1.52) or rand(2.01,3.8)
+			effect(p,lifetime,function(k,t)
+				local dt=t-prev
+				prev=t
+				if not settle then
+					v-=Y*(glowing and 13 or 29)*S*dt
+					local delta=v*dt
+					local contact=cast(loc,delta)
+					if contact then
+						local n=contact.Normal
+						loc=contact.Position+n*(radius+.018)
+						v=(v-n*(v:Dot(n)*1.54))*.61
+						spin*=.48 bounces+=1
+						if bounces>=3 or (v.Magnitude<5 and n.Y>.65) then
+							settle=true
+							cf=frame(loc,tangent(cf.LookVector,n),n)
+						end
+					else loc+=delta end
+					if not settle then
+						cf=CF(loc)*cf.Rotation*A(spin.X*dt,spin.Y*dt,spin.Z*dt)
+					end
+					p.CFrame=cf
+				end
+				p.Transparency=ease(k,glowing and .24 or .73,1)
+			end)
+		end
+		for _,p in ipairs(tv:GetChildren()) do
+			if p:IsA("BasePart") and (p.Name=="Control" or p.Name=="Foot" or p.Name=="Grille") then
+				p.Parent=map
+				fling(p,unit(p.Position-ctr+V(rand(-4,4),rand(4,9),rand(-4,4)),Y),rand(7,15),false)
+			end
+		end
+		tv:Destroy()
+		for j=1,38 do
+			local a=j*2.39996
+			local radial=V(cos(a),0,sin(a))
+			local dir=unit(radial*rand(.49,1.11)+Y*rand(.32,1.59),Y)
+			local sz=j<=7 and V(rand(.93,1.74),.11,rand(1.05,1.76)) or V(rand(.21,.62),rand(.12,.48),rand(.31,.95))
+			local part=solid(map,"CabinetFragment",sz*S,CF(ctr+radial*S*.96)*A(a,0,a*.6),
+				j%7==0 and RGB(57,66,69) or RGB(30,26,32),j%3==0 and metal or mat,j%2==0 and "w" or nil)
+			fling(part,dir,rand(8.15,16.9),false)
+		end
+		for j=1,74 do
+			local a=j*2.39996
+			local dir=unit(V(cos(a),rand(-.16,1.88),sin(a)),Y)
+			local cool=j%3==0
+			local col=cool and ice or RGB(255,206,81)
+			local d=S*(cool and rand(.094,.22) or rand(.034,.083))
+			local p=solid(map,"Arc",V(d,d,d),CF(ctr+dir*S*.65),col,neon,"o")
+			local l=make("Attachment",p,{Position=X*d*.6})
+			local r=make("Attachment",p,{Position=-X*d*.6})
+			make("Trail",p,{Attachment0=l,Attachment1=r,FaceCamera=true,MinLength=.03,Lifetime=cool and .063 or .129,
+				WidthScale=NumberSequence.new(1,.02),Transparency=NumberSequence.new(.01,1),LightEmission=1,
+				Color=ColorSequence.new(col,cool and RGB(121,155,255) or RGB(247,112,22))})
+			fling(p,dir,rand(13.7,23.5),true)
+		end
+		for j=1,23 do
+			local a=j*2.39996
+			local axis=unit(V(cos(a),rand(-.22,1.33),sin(a)),Y)
+			local delay=rand(0,.15)
+			local extent=rand(6.7,11.9)*S
+			local w=S*rand(.038,.106)
+			local p=solid(map,"CathodeRay",V(w,w,w),CF(ctr),j%4==0 and ice or flash,neon,"o")
+			p.Transparency=1
+			effect(p,.48+delay,function(k,t)
+				if t<delay then return end
+				local u=(t-delay)/.48
+				local len=(.15+sin(pi*u^.62)*3.65)*S
+				local pt=ctr+axis*extent*(1-(1-u)^3)
+				p.CFrame=CFrame.lookAt(pt,pt+axis)
+				p.Size=V(w,w,len)
+				p.Transparency=.11+.89*ease(u,.21,.9)
+			end)
+		end
+		task.delay(.18,function()
+			if current==session and node.Parent then
+				cloud("Afterglow","fire_sparks_main.dds",49,1.61,flash,ember,27,-11,1.15,1.63,.97,.98)
+				cloud("Ion trail","sparkles_main.dds",23,1.78,ice,RGB(166,169,255),19,-6,1.2,1.7,.86,1)
+			end
+		end)
+		shake=max(shake,2.18) noise=.61
+		sound("impact_explosion_03.mp3",.79,.79,"body")
+		sound(landFX,.54,.48,"body")
+		task.delay(.143,function()
+			if current==session then
+				sound("impact_explosion_03.mp3",.39,.46,"body")
+				sound(riseFX,.37,1.77,"glass")
+			end
+		end)
+	end
+	local function usable()
+		return not (menuOpen or changing or Gui.MenuIsOpen or UIS:GetFocusedTextBox())
+	end
+	local press,combat,beginArrival,updateArrival
+	if kind==1 then
+		beginArrival=function()
+			if tvIn or act or air then return end
+			autoIntro=false
+			facing=tangent(-view,Y)
+			velocity=O basis=frame(pos,facing,Y) rest=0 stance=0
+			sit=false crouch=false orbit=false
+			table.clear(feet)
+			tvIn={start=clock}
+			sound(riseFX,.193,.52,"voice")
+		end
+		updateArrival=function()
+			if tvIn and clock-tvIn.start>=1.55 then tvIn=nil end
+		end
+		press=function(key)
+			if current~=session or not usable() then return end
+			if key=="Help" then guideUntil=clock<guideUntil and 0 or clock+5 return end
+			if key=="Inspect" then orbit=not orbit return end
+			if key=="Run" then running=not running return end
+			if key=="Dummy" and not act then practice() return end
+			if tvIn or act or air then return end
+			if key=="Appear" then beginArrival() return end
+			if key=="Crawl" or key=="Prone" then crouch=not crouch sit=false return end
+			if key=="Rest" then sit=not sit crouch=false return end
+			if key=="Jump" then sit=false drop(true) return end
+			if key~="Pounce" then return end
+			local d=nearby(13.71*size,.255,view,false)
+			local aim=d and unit(plane(d.part.Position-pos,Y),view) or view
+			local dist=d and clamp(plane(d.part.Position-pos,Y).Magnitude-3.68*size,0,9.95*size) or 3.9*size
+			for i=1,3 do
+				local block=cast(pos+Y*(.3+i*1.52)*size,aim*(dist+1.24*size))
+				if block then dist=min(dist,max(0,block.Distance-1.24*size)) end
+			end
+			local floor=cast(pos+aim*dist+Y*2.08,-Y*5.279)
+			if not floor or floor.Normal.Y<.58 then return end
+			local goal=floor.Position
+			local ground=cast(goal+aim*3.68*size+Y*2.8,-Y*6.2)
+			local point=ground and ground.Position or goal+aim*3.68*size
+			local base=goal+Y*size*.6
+			if not ground or ground.Normal.Y<.54 or abs(point.Y-goal.Y)>size*1.24 or cast(base,aim*3.65*size) then d=nil end
+			local roof=cast(goal+Y*size,11.76*size*Y)
+			local lift=roof and clamp((roof.Distance/size-8.67)/2.54,0,1) or 1
+			local clockwise=aim:Cross(Y):Dot(-view)>0 and -1 or 1
+			crouch=false sit=false orbit=false velocity=O
+			table.clear(feet)
+			act={id=key,t=0,chosen=d,glance=clockwise*1.31,dir=aim,start=pos,dest=goal,lift=lift,
+				grip=d and d.part.CFrame or CF(point),ground=frame(point+Y*.505,-aim,Y)*A(pi/2,0,0)}
+			sound(fallFX,.31,1.08,"body")
+		end
+		combat=function(dt)
+			local a=act
+			if not a then return end
+			a.t+=dt
+			local t,d=a.t,a.chosen
+			local progress=ease(t,.039,.614)
+			pos=a.start:Lerp(a.dest,progress)
+			if t>=.058 and not a.rush then
+				a.rush=true
+				sound(riseFX,.32,.82,"voice")
+			end
+			if d and not a.prey and t>=.103 then
+				local eye=pos+Y*2.84
+				if targets[d.m]~=d or not d.part.Parent or (d.part.Position-a.grip.Position).Magnitude>4.5 or cast(eye,d.part.Position-eye) then
+					a.chosen=nil
+				else
+					copy(d)
+					d.mode="held" d.origin=d.cf d.since=clock d.force=a.dir
+					a.prey=d a.startGrip=d.cf
+					sound(landFX,.24,1.13,"body")
+				end
+			end
+			if a.prey and (targets[a.prey.m]~=a.prey or not a.prey.body) then
+				a.prey=nil a.chosen=nil
+			end
+			if a.prey then
+				local rise=ease(t,.108,.323)
+				local dive=ease(t,.359,.806)
+				local high=a.dest+(a.dir*4.53+Y*(6.64+2.59*a.lift))*size
+				local at=a.startGrip.Position:Lerp(high,rise):Lerp(a.ground.Position,dive)
+				local swing=sin(pi*dive)
+				at+=a.dir*(.43*size*swing)
+				local bounce=pulse(t,.806,.862,.877,.996)*.172
+				a.grip=CF(at+Y*bounce)*a.startGrip.Rotation:Lerp(a.ground.Rotation,ease(t,.108,.445))*A(.25*swing,0,-.116*swing)
+			else a.grip=a.ground end
+			if t>=.806 and not a.landed then
+				a.landed=true impact(false) shake=.85
+				footfall(2)
+			end
+			if not a.prey and t>1.376 then act=nil table.clear(feet) return end
+			if t>=2.62 and not a.drawn then
+				a.drawn=true sound(fallFX,.41,1.25,"body")
+			end
+			if t>=2.973 and not a.struck then
+				a.struck=true
+				impact(true) shake=1.48
+				if d and targets[d.m]==d and d.body then
+					d.cf=a.grip d.hp=0 d.mode="pinned" d.origin=a.grip d.since=clock
+					spray(a.grip.Position+Y*.34,Y,.46)
+				end
+			end
+			if t>=3.176 and not a.done then
+				a.done=true
+				if d and targets[d.m]==d and d.body then
+					local at=a.grip.Position+Y*.8
+					spray(at,unit(Y-a.dir*.21,Y),1.16)
+					shards(at,Y,13,RGB(81,13,18))
+					shake=1.09
+					sound(riseFX,.32,.48,"voice")
+				end
+			end
+			if t>=5.526 then act=nil table.clear(feet) end
+		end
+	elseif kind==2 or kind==5 then
+		beginArrival=function()
+			if act or tvIn or air then return end
+			autoIntro=false
+			orbit=false sit=false crouch=false crawl=false
+			stance=0 rest=0 prone=0 velocity=O
+			if kind==5 and session.bait then
+				local bait=session.bait
+				if targets[bait.m]==bait then
+					release(bait) targets[bait.m]=nil bait.m:Destroy()
+					local idx=table.find(training,bait.m)
+					if idx then table.remove(training,idx) end
+				end
+				session.bait=nil
+			end
+			local d=nearby(kind==5 and 18 or min(7,2.7*size),kind==5 and -1.01 or .3,view,false)
+			facing=tangent(-view*.86+view:Cross(Y)*.51,Y)
+			if kind==5 and d then
+				local aim=unit(plane(d.part.Position-pos,Y),facing)
+				if aim:Dot(-view)>.66 then facing=aim end
+			end
+			basis=frame(pos,facing,Y)
+			table.clear(feet)
+			local base=basis
+			if d and kind~=5 then
+				local ground=cast(d.part.Position+Y,-Y*9)
+				if ground and abs(ground.Position.Y-pos.Y)<2.5 then
+					base=frame(ground.Position-facing*(.42*size)+facing:Cross(Y)*(1.02*size),facing,Y)
+				else
+					d=nil
+				end
+			end
+			local crt=make("Model",map,{Name="Receiver"})
+			local delay=math.max(1.7,cfg.TVDelay)
+			local seq={breakAt=clock+delay,delay=delay,tv=crt,lines={},frame=base}
+			tvIn=seq
+			if not d then d=practice(true,facing) seq.standin=d end
+			if kind==5 then
+				local old=session.receiver
+				if old then old:Destroy() end
+				session.receiver=crt
+				seq.waiting=true
+				if seq.standin then session.bait=seq.standin table.insert(training,seq.standin.m) end
+				notify(d and "T  Выйти из телевизора" or "X  Манекены       T  Выйти из телевизора",5)
+			end
+			seq.chosen=d
+			local function prop(name,sz,cframe,col,m,k)
+				local part=solid(crt,name,sz*size,base*(cframe.Rotation+cframe.Position*size),col,m,k)
+				part.CastShadow=false
+				return part
+			end
+			local casing=RGB(32,29,34)
+			prop("Bakelite",V(3.64,3.32,1.77),CF(0,1.69,2.14),casing,mat)
+			prop("Back",V(3.11,2.86,1.29),CF(0,1.7,3.38),black,mat)
+			prop("Bezel",V(3.41,2.67,.2),CF(0,1.9,1.23),RGB(60,55,61),metal)
+			seq.tube=prop("Tube",V(3.22,2.49,.18),CF(0,1.9,1.1),RGB(6,5,9),mat)
+			prop("Lip",V(3.64,.077,.15),CF(0,.14,1.19),black,metal)
+			for j=0,5 do
+				prop("Control",V(.089,.146,.069),CF(-1.51+j*.155,.36,1.23),edge,metal)
+			end
+			for j=0,11 do
+				prop("Grille",V(.044,.17,.03),CF(.29+j*.088,.37,1.24),black,mat)
+			end
+			prop("Standby",V(.089,.05,.03),CF(1.56,.36,1.24),red,neon)
+			for i=-1,1,2 do
+				prop("Foot",V(.65,.09,1.42),CF(1.31*i,.05,2.18),black,mat)
+			end
+			local lamp=prop("Light",V(.02,.02,.02),CF(0,2,.1),black,mat)
+			lamp.Transparency=1
+			seq.light=make("PointLight",lamp,{Range=12,Brightness=1.6,Shadows=false,Color=RGB(198,213,225)})
+			local plate=prop("GlassPlate",V(3.21,2.49,.018),CF(0,1.9,kind==5 and .968 or .554),black,mat)
+			plate.Transparency=1
+			seq.glass=make("SurfaceGui",plate,{Name="BreakPattern",Face=Enum.NormalId.Front,
+				CanvasSize=Vector2.new(640,500),LightInfluence=0,AlwaysOnTop=false})
+			if kind==5 then
+				seq.glass.Adornee=plate seq.glass.Parent=ui
+				local v=make("ViewportFrame",seq.glass,{Size=UDim2.fromScale(1,1),BackgroundColor3=black,
+					BackgroundTransparency=1,Ambient=RGB(101,94,100),LightColor=RGB(222,221,238),
+					LightDirection=Vector3.new(.42,-.45,.68),ImageColor3=RGB(186,202,229)})
+				seq.lens=make("Camera",v,{FieldOfView=20})
+				v.CurrentCamera=seq.lens
+				seq.film=make("WorldModel",v,{})
+				model.Parent=seq.film
+				seq.v=v
+				seq.born=clock
+				seq.roll=panel(seq.glass,"Tracking",0,0,640,12,RGB(156,177,190),.74)
+				for k=1,53 do panel(seq.glass,"Scan",0,k*9.34,640,3,black,.47) end
+			end
+			for j=1,32 do
+				seq.lines[j]=prop("Snow",V(3.08,.039,.009),CF(0,.691+j*.073,.924),j%3==0 and steel or RGB(166,181,203),neon)
+				seq.lines[j].Transparency=1
+			end
+			seq.cues={{.31,354,254,89,8},{.46,408,233,126,9},{.58,239,166,135,10},
+				{.727,337,308,148,10},{.84,346,208,183,12},{.926,306,254,231,16}}
+			seq.nextCue=1
+			if kind~=5 then seq.hiss=sound(fallFX,.11,1.52,"glass") end
+			if seq.hiss then seq.hiss.Looped=true end
+		end
+		local function fracture(a,cue)
+			local cx,cy,radius,n=cue[2],cue[3],cue[4],cue[5]
+			local function crack(x,y,u,v,w,alpha)
+				local dx,dy=u-x,v-y
+				local seg=panel(a.glass,"Glass",(x+u)*.5,(y+v)*.5,math.sqrt(dx*dx+dy*dy)+1,w,RGB(244,235,225),alpha)
+				seg.AnchorPoint=Vector2.new(.5,.5)
+				seg.Rotation=math.deg(math.atan2(dy,dx))
+			end
+			local last={}
+			for i=1,n do
+				local angle=tau*(i+rand(-.24,.24))/n
+				local r=radius*rand(.66,1.21)
+				local x,y=cx,cy
+				for k=1,4 do
+					local turn=angle+rand(-.33,.33)
+					local reach=r*(.115+.056*k)
+					local u=clamp(x+cos(turn)*reach,5,635)
+					local v=clamp(y+sin(turn)*reach,5,495)
+					crack(x,y,u,v,5.7-k*.72,rand(.06,.32))
+					if last[k] and (k==1 or rand(0,1)<.47) then crack(u,v,last[k].X,last[k].Y,2.55,.37) end
+					last[k]=Vector2.new(u,v)
+					if k>1 and i%2==0 then
+						local fork=angle+(k%2==0 and -.85 or .7)
+						crack(x,y,clamp(x+cos(fork)*reach*.68,4,636),clamp(y+sin(fork)*reach*.68,4,496),2.1,.27)
+					end
+					x,y=u,v
+				end
+			end
+		end
+		local function shatter(a)
+			if a.hiss then a.hiss:Stop() end
+			if a.film then
+				model.Parent=map a.film=nil
+				if a.glass.Adornee then a.glass.Adornee:Destroy() end
+				a.glass:Destroy()
+			elseif a.glass.Parent then a.glass.Parent:Destroy() end
+			for _,p in a.lines do p:Destroy() end
+			a.tube.Color=RGB(5,4,7) a.tube.Material=mat
+			impact(true)
+			sound("impact_water.mp3",.51,2.52,"glass")
+			sound(landFX,.48,2.83,"glass")
+			local origin=a.frame*V(0,1.85*size,.82*size)
+			local floor=a.frame.Position.Y+.04
+			local unitSize=size
+			local glassWhite=RGB(250,248,255)
+			local ice=RGB(178,213,250)
+			local base=a.tv:GetPivot()
+			local strip=solid(map,"Phosphor",V(3.13,2.38,.021)*size,a.frame*CF(V(0,1.9,.545)*size),glassWhite,neon)
+			effect(strip,.43,function(k,age)
+				local fade=ease(k,0,.255)
+				strip.Size=V(3.13*(1-.98*ease(k,.19,.56)),.018+2.36*(1-fade),.014)*unitSize
+				strip.Transparency=.07+.93*ease(k,.26,.61)
+				local kick=sin(age*31)*math.exp(-age*9)*(1-ease(k,.71,1))
+				a.tv:PivotTo(base*CF(0,abs(kick)*.096*unitSize,.165*kick*unitSize)*A(.084*kick,0,.026*kick))
+			end)
+			for j=1,117 do
+				local angle=j*2.39996
+				local edge=j>62
+				local dust=j>91
+				local radius=edge and rand(.84,1.01) or rand(.14,.86)
+				local x,y=cos(angle),sin(angle)
+				local start=origin+a.frame:VectorToWorldSpace(V(1.51*x*radius,1.18*y*radius,-.23)*unitSize)
+				local delay=edge and (.103+rand(0,.22)) or (.016+.058*radius)
+				local speed=V(x*rand(1.73,5.23),rand(1.82,5.27)+y*1.98,-rand(1.91,6.12))
+				if dust then speed*=1.24 end
+				local v=a.frame:VectorToWorldSpace(speed*unitSize)
+				local w=(dust and rand(.031,.084) or rand(.135,.356))*unitSize
+				local shard=solid(map,"TVGlass",V(.026,w,w*rand(1.11,2.03)),CF(start),j%4==0 and ice or glassWhite,neon,"w")
+				shard.Transparency=1
+				if j%6==0 then
+					local left=make("Attachment",shard,{Position=Y*w*.13})
+					local right=make("Attachment",shard,{Position=-Y*w*.13})
+					make("Trail",shard,{Attachment0=left,Attachment1=right,FaceCamera=true,MinLength=.03,
+						Lifetime=.077,Color=ColorSequence.new(glassWhite,ice),Transparency=NumberSequence.new(.35,1)})
+				end
+				local spin=rand(3.9,10.1)
+				local fall=unitSize*7.52
+				local dtHit=(v.Y+math.sqrt(v.Y*v.Y+4*fall*max(0,start.Y-floor)))/(2*fall)
+				local last=start
+				local impactPoint
+				local hitTime=dtHit
+				effect(shard,delay+dtHit+rand(.22,.58),function(k,age)
+					age-=delay
+					if age<0 then return end
+					local t=min(age,hitTime)
+					local p=start+v*t-Y*fall*t*t
+					local roll=j+t*spin
+					local rot=A(roll*.46,pi*.5+sin(roll)*.79,roll)
+					if not impactPoint then
+						local wall=cast(last,p-last)
+						if wall then
+							impactPoint=wall.Position+wall.Normal*.04
+							hitTime=age
+							v=(v-2*wall.Normal*v:Dot(wall.Normal))*.65
+						elseif age>=dtHit then impactPoint=p end
+						last=p
+					end
+					if impactPoint then
+						local bounce=age-hitTime
+						p=impactPoint+plane(v,Y)*min(bounce,.27)*.23+Y*(.022+max(0,bounce*(3.28-12*bounce)))
+						rot=A(0,roll,pi/2)
+					end
+					shard.CFrame=CF(p)*a.frame.Rotation*rot
+					shard.Transparency=.026+.974*ease(k,.69,1)
+				end)
+			end
+			for i,sec in ipairs({.083,.203,.47,.79,1.13}) do
+				task.delay(sec,function()
+					if current~=session then return end
+					sound(i<3 and riseFX or landFX,.26/(i^.51),rand(1.88,3.55),"glass")
+				end)
+			end
+		end
+		updateArrival=function()
+			local a=tvIn
+			if not a then return end
+			if a.film then
+				if a.waiting then a.breakAt=clock+a.delay end
+				local elapsed=clock-a.born
+				local u=elapsed%4.92
+				local jump=pulse(u,.927,.969,1.08,1.216)+pulse(u,2.411,2.592,2.964,3.713)
+				local reveal=a.waiting and 0 or ease(clock-a.breakAt,-a.delay,-.32)
+				local beat=a.thump and math.exp(-17*(clock-a.thump)) or 0
+				local strength=clamp(.055+.721*jump+.633*reveal+.353*beat,0,1)
+				local drift=.103*sin(elapsed*.92)+rand(-.017,.017)*(1+jump*2)
+				a.lens.CFrame=a.frame*CF(V(drift,1.816+.045*sin(clock*1.35),-1.57+1.03*jump+1.11*reveal)*size)*A(0,pi,.051-.117*jump)
+				a.v.ImageTransparency=1-strength*(1-ease(clock-a.breakAt,-.146,-.046))
+				a.roll.Position=UDim2.fromOffset(0,(clock*184)%490)
+				a.roll.BackgroundTransparency=rand(.63,.939)
+				if a.waiting then
+					a.tube.Color=RGB(21,24,31)
+					a.tube.Material=neon
+					a.light.Range=4.2*size
+					a.light.Brightness=.41+.68*jump+rand(.01,.13)
+					for j,line in a.lines do
+						line.Transparency=.952-.23*max(0,1-abs((clock*15)%34-j)*.44)-rand(.008,.073)
+					end
+					return
+				end
+			end
+			local sec=clock-a.breakAt
+			local t=sec+1.7
+			local d=a.chosen
+			if sec<0 then
+				local u=1+sec/a.delay
+				local cue=a.cues[a.nextCue]
+				if cue and u>=cue[1] then
+					a.nextCue+=1
+					fracture(a,cue)
+					a.thump=clock
+					local power=.13+.028*a.nextCue
+					sound(landFX,power,rand(1.12,1.85),"glass")
+					sound(riseFX,power*.62,rand(1.91,2.73),"glass")
+					shake=.19+power*.69
+				end
+				local tap=a.thump and math.exp(-17*(clock-a.thump)) or 0
+				local flash=ease(sec,-.109,-.022)
+				local onTime=ease(u,.13,.24)
+				local signal=onTime*(.11+.18*u+.42*tap+rand(.03,.13))
+				local cold=RGB(9,8,12):Lerp(RGB(83,100,124),signal)
+				a.tube.Material=neon
+				a.tube.Color=cold:Lerp(RGB(246,248,255),flash)
+				local sweep=(clock*18)%34
+				for j,p in a.lines do
+					local light=j%3==0 and .13 or .23
+					p.Transparency=1-clamp(onTime*(light*rand(.06,1)+.26*tap+max(0,1-abs(sweep-j))*.38)*(1-flash),0,.74)
+				end
+				a.light.Color=RGB(183,207,239):Lerp(RGB(222,235,255),flash)
+				a.light.Range=6.4*size
+				a.light.Brightness=signal*.81+tap*1.17+flash*3.2
+				if a.hiss then a.hiss.Volume=onTime*(.1+.14*u) end
+			elseif not a.broken then
+				a.broken=true
+				shatter(a)
+				a.light.Brightness=6.9
+			else
+				a.light.Brightness=6.9*(1-ease(sec,0,.19))+1.94*pulse(sec,.192,.22,.233,.324)+.48*(1-ease(sec,.42,1.63))
+			end
+			if t>2.22 and not a.braced then
+				a.braced=true
+				sound(landFX,.33,.81,"body")
+			end
+			if t>(kind==5 and 5.45 or 2.78) and not a.pushed then
+				a.pushed=true
+				sound(riseFX,.37,.54,"body")
+			end
+			if t>(kind==5 and 5.79 or 3.64) and not a.swung then
+				a.swung=true
+				sound(fallFX,.28,1.66)
+			end
+			if kind==5 then
+				if sec>=5.71 then
+					tvIn=nil
+					a.light.Enabled=false
+					table.clear(feet)
+				end
+				return
+			end
+			if t>=4.07 and not a.hit then
+				a.hit=true
+				local origin=a.frame*V(-1.02*size,1.15*size,-.43*size)
+				if d and targets[d.m] and d.part.Parent and d.hp>0 and (d.part.Position-origin).Magnitude<5.4 then
+					hit(d,150,"burst",a.frame.LookVector)
+					shake=1.38
+				else
+					impact(true)
+					shards(origin-up*size,up,12,steel)
+				end
+			end
+			if t>=4.68 then
+				tvIn=nil
+				detonate(a.tv,a.frame,size)
+				if a.standin then
+					local extra=a.standin
+					task.delay(1.63,function()
+						if current==session and targets[extra.m]==extra then
+							targets[extra.m]=nil
+							release(extra) extra.m:Destroy()
+						end
+					end)
+				end
+			end
+		end
+		local lengths={Skewer=2.27,Stomp=2.46,Slash=.62,Lance=1.58,Devour=3.95,Dash=.49,Hook=2.06,Rend=2.53}
+		press=function(key)
+			if not usable() or current~=session then return end
+			if key=="Help" then guideUntil=clock<guideUntil and 0 or clock+5 return end
+			if key=="Inspect" then orbit=not orbit return end
+			if tvIn then
+				if kind==5 and tvIn.waiting then
+					if key=="Dummy" then
+						practice(false,facing)
+						tvIn.chosen=nearby(18,-1.01,facing,false)
+					elseif key=="Appear" then
+						local d=nearby(18,-1.01,facing,false)
+						if not d then
+							notify("Нужна цель поблизости. X — поставить манекены",3.1)
+							return
+						end
+						tvIn.chosen=d
+						tvIn.waiting=false
+						tvIn.hiss=sound(fallFX,.11,1.31,"glass")
+						if tvIn.hiss then tvIn.hiss.Looped=true end
+						tvIn.breakAt=clock+tvIn.delay
+						expires=0
+					end
+					return
+				end
+				if key=="Appear" and tvIn.breakAt-clock>.7 then tvIn.breakAt=clock+.7 end
+				return
+			end
+			if key=="Appear" then beginArrival() return end
+			if key=="Run" then running=not running return end
+			if key=="Talk" or key=="Signal" then
+				if clock>=voxEnd then call(key=="Talk") end
+				return
+			end
+			if key=="Dummy" then if not act then practice() end return end
+			if key=="Crawl" or key=="Prone" then
+				if act then if kind==5 then act.after=key end return end
+				if key=="Prone" then crawl=not crawl crouch=crawl else crouch=not crouch or crawl crawl=false end
+				sit=false
+				return
+			end
+			if key=="Rest" then
+				if not air and not act then sit=not sit crouch=false crawl=false end
+				return
+			end
+			if key=="Jump" then
+				if not air and not act then
+					sit=false
+					drop(true)
+					sound(fallFX,.12,2.1)
+				end
+				return
+			end
+			if kind==5 and key=="Slash" and act and act.t>=act.durA-.29 then
+				act.after=act.after or "Slash"
+			end
+			if act or (times[key] or 0)>clock then return end
+			sit=false
+			orbit=false
+			local enemy
+			if key=="Skewer" or key=="Hook" or key=="Rend" or key=="Devour" or key=="Lance" or key=="Stomp" or key=="Slash" then
+				local reach=key=="Lance" and (kind==5 and 19.5 or 22) or (key=="Slash" and 16 or 18)
+				enemy=nearby(reach,.51,view,false)
+				if kind==5 and not enemy then enemy=nearby(reach,.48,facing,false) end
+				if not enemy and (key=="Devour" or key=="Skewer") then notify("Подойди ближе и повернись к цели") return end
+			end
+			local primary=kind==5 and key=="Slash"
+			if primary and enemy then key="Skewer" end
+			local dir=enemy and unit(plane(enemy.part.Position-pos,up),view) or view
+			local a={id=key,t=0,durA=lengths[key],dir=dir,chosen=enemy}
+			if primary and enemy then
+				combo=clock-lastHit<3.65 and combo%2+1 or 1
+				lastHit=clock
+				a.mirror=combo==2 and -1 or 1
+				a.durA=2.67
+			end
+			if kind==5 then
+				if key=="Skewer" then
+					a.durA=2.67 times[key]=clock+2.67 crawl=false crouch=false
+				elseif key=="Lance" then
+					a.durA=1.56
+				end
+				a.point=enemy and enemy.part.Position or pos+dir*(key=="Lance" and 6.93 or 5.22)*size+up*size*mix(1.382,.613,stance)
+			end
+			if key=="Stomp" then
+				local goal=enemy and enemy.part.Position or pos+dir*12+up*2
+				local floor=cast(goal+up,-up*9)
+				a.point=floor and floor.Position or goal-up*2
+				sound(fallFX,.24,1.24)
+			elseif key=="Slash" then
+				combo=clock-lastHit<1.12 and combo%3+1 or 1
+				a.step=combo lastHit=clock
+				if kind==5 then
+				a.contact=({.321,.385,.436})[combo]
+				a.release=({.526,.57,.641})[combo]
+				a.durA=({.883,.917,1.093})[combo]
+				else
+					sound(fallFX,.21,combo==3 and 1.4 or 2.5)
+				end
+			elseif key=="Dash" then
+				sound(fallFX,.36,1.6) noise=.5
+			elseif key=="Hook" or key=="Rend" then
+				sound(fallFX,.28,.97)
+			else
+				sound(riseFX,.24,.47)
+			end
+			for _,k in list do
+				if k[1]==key then times[key]=clock+k[2] end
+			end
+			if kind==5 and (key=="Lance" or key=="Slash") then times[key]=clock+a.durA end
+			act=a
+		end
+		combat=function(dt)
+			if not act then return end
+			local a=act
+			a.t+=dt
+			local key,t=a.id,a.t
+			if kind==5 and (key=="Skewer" or key=="Slash" or key=="Lance") then
+				local skewer=key=="Skewer"
+				local slash=key=="Slash"
+				local d=a.chosen
+				local sign=a.mirror or 1
+				local reach=skewer and 18.75 or slash and 16.4 or 20.25
+				local contact=skewer and .345 or slash and a.contact or .206
+				if not a.done and d and d.part.Parent then a.point=d.part.Position end
+				if not a.done and t>=contact then
+					a.done=true
+					local eye=pos+Y*(3.28-1.42*stance)
+					if not d or not targets[d.m] or not d.part.Parent or d.hp<=0 or (d.part.Position-eye).Magnitude>reach
+						or cast(eye,d.part.Position-eye) then
+						if not slash then a.durA=skewer and .75 or .693 end
+					elseif slash then
+						-- A free jab started without a target. Never catch a passer-by.
+						a.chosen=nil
+					else
+						a.prey=d
+						hit(d,160,"held",a.dir)
+						a.grip=d.origin
+						if not skewer then jets(d.cf.Position,a.dir,1,"hook") end
+						sound(riseFX,.223,.614,"body")
+					end
+				end
+				d=a.prey
+				if d and targets[d.m] and d.mode=="held" then
+					local front=frame(pos,a.dir,Y)
+					if skewer then
+						local lift=ease(t,.355,.963)
+						local lower=ease(t,1.052,1.689)
+						local skew=sin(t*12)*.043
+						local high=front*CF(V(sign*(-.91+skew),6.715,-3.76)*size)*A(-.134,pi,.159*sign)
+						local low=front*CF(V(-.7*sign,1.33,-4.41)*size)*A(-.236,pi,.153*sign)
+						local swing=sin(lift*pi)
+						a.grip=d.origin:Lerp(high,lift):Lerp(low,lower)
+						a.grip=(a.grip+front.RightVector*(-1.05*swing*sign))*A(-.393*swing,0,.313*sin(lower*pi)*sign)
+						if t>=1.13 and not a.twist then
+							a.twist=true sound(landFX,.11,.73,"body")
+						end
+						if t>=1.683 and not a.whip then
+							a.whip=true sound(fallFX,.30,1.42,"body")
+						end
+						if t>=1.934 then
+							scatter(d,a.grip,a.dir,-sign,true)
+							jets(a.grip.Position+Y*.53,a.dir,sign,"finish")
+						end
+					else
+						local pull=ease(t,.218,.534)
+						local down=ease(t,.579,.796)
+						local high=front*CF(V(1.122,3.988-1.73*stance,-3.52)*size)*A(-.67,pi,.832)
+						if not a.floor then
+							local target=front*V(.477*size,.84,-4.184*size)
+							local ground=cast(target+Y*2.6,-Y*11)
+							a.floor=frame((ground and ground.Position or target-Y*.84)+Y*.671,-a.dir,Y)*A(-pi/2,0,.225)
+						end
+						a.grip=d.origin:Lerp(high,pull):Lerp(a.floor,down)
+						if t>=.796 and not a.crushed then
+							a.crushed=true jets(a.floor.Position,a.dir,1,"slam")
+						end
+						if t>=1.087 then
+							d.mode="pinned" d.since=clock d.origin=a.floor d.cf=a.floor
+							jets(a.floor.Position+Y*.227,a.dir,-1,"hook")
+						end
+					end
+				end
+			elseif key=="Slash" and t>=.234 and not a.done then
+				a.done=true
+				local d=nearby(16.4,.35,a.dir,false)
+				if d then hit(d,120,"burst",a.dir) shake=1.35 end
+			elseif key=="Stomp" then
+				if t>=.466 and not a.done then
+					a.done=true
+					impact(true)
+					local d=a.chosen
+					if d and targets[d.m] and d.part.Parent and (d.part.Position-a.point).Magnitude<7 then
+						a.prey=d
+						hit(d,150,"held",a.dir)
+						a.grip=frame(a.point+Y*.79,-a.dir,Y)*A(-pi/2,0,.23)
+						spray(a.point+Y,up,.78)
+					else
+						shards(a.point,up,9,steel)
+					end
+				end
+				local d=a.prey
+				if t>=1.43 and not a.finished then
+					a.finished=true
+					impact(true)
+					if d and targets[d.m] and d.mode=="held" then
+						d.mode="burst" d.since=clock d.origin=d.cf
+						spray(a.point+Y*.96,Y,1.27)
+						shake=1.74
+					end
+				end
+			elseif key=="Dash" and t<=.36 then
+				for _,d in ipairs(nearby(6.5,.04,a.dir,true)) do
+					if not a[d] then a[d]=true hit(d,110,"fall",a.dir) end
+				end
+			elseif key=="Hook" or key=="Rend" then
+				local split=key=="Rend"
+				local contact=split and .46 or .32
+				local finish=split and 1.69 or 1.21
+				local front=frame(pos,a.dir,Y)
+				if not a.done and t>=contact then
+					a.done=true
+					local d=nearby(19,.43,a.dir,false)
+					if not d then
+						a.durA=.92
+						sound(fallFX,.23,1.67)
+						return
+					end
+					a.prey=d
+					hit(d,150,"held",a.dir)
+					if split then
+						local second=nearby(19,.45,a.dir,false)
+						if second then
+							a.other=second
+							if front:PointToObjectSpace(d.origin.Position).X>front:PointToObjectSpace(second.part.Position).X then
+								a.other,a.prey=d,second
+							end
+							hit(second,150,"held",a.dir)
+						end
+					else
+						local floor=cast(front*V(-1.78*size,1.7,-5.32*size),-Y*12)
+						a.floor=floor and floor.Position.Y or pos.Y
+					end
+				end
+				if not a.prey or a.finished then if t>=a.durA then act=nil end return end
+				local lift=ease(t,contact,split and 1.07 or .88)
+				local crush=ease(t,.94,1.21)
+				local rip=ease(t,1.49,1.74)
+				local shiver=pulse(t,.93,1.08,1.49,1.64)*sin(t*57)
+				for i,d in ipairs({a.prey,a.other}) do
+					if not targets[d.m] or d.mode~="held" then continue end
+					local side=i==1 and -1 or 1
+					local goal
+					if split then
+						local dx=a.other and side*(1.93-1.37*ease(t,.97,1.45)+3.97*rip) or 0
+						goal=front*CF(V(dx,6.42-stance*2+.064*shiver-.43*rip,-4.09)*size)*A(-.23,pi,side*(.21+shiver*.09+rip*.81))
+					else
+						local arc=front*CF(V(2.42-4.2*crush,9.78-stance*3,-3.57-1.75*crush)*size)*A(.36-1.96*crush,pi,.78-1.04*crush)
+						goal=arc+Y*((a.floor+.69-arc.Y)*crush)+front.LookVector*(1.41*size*sin(crush*pi))
+					end
+					local grip=d.origin:Lerp(goal,lift)
+					if i==1 then a.grip=grip else a.grip2=grip end
+					if t>=finish then
+						d.mode="burst" d.origin=grip d.since=clock
+						spray(grip.Position,Y,a.other and .87 or 1.27)
+					end
+				end
+				if t>=finish then
+					a.finished=true impact(true) shake=1.84
+					if a.grip then
+						if split then
+							for _,s in ipairs({-1,1}) do spray(a.grip.Position,unit(front.RightVector*s+.3*Y,Y),.58) end
+						else
+							shards(a.grip.Position,Y,14,steel)
+						end
+					end
+				end
+			elseif key=="Lance" or key=="Devour" then
+				local eat=key=="Devour"
+				local startHit=eat and .524 or .275
+				if t>=startHit and not a.done then
+					a.done=true
+					local d=nearby(eat and 18.5 or 22.3,.5,a.dir,false)
+					if d then
+						a.prey=d
+						hit(d,150,"held",a.dir)
+					else
+						shards(a.tip or pos+a.dir*9+up*2,up,6,tint)
+						a.durA=.8
+					end
+				end
+				local d=a.prey
+				if d and targets[d.m] and d.mode=="held" then
+					local front=frame(pos,a.dir,up)
+					if eat then
+						local lift=pulse(t,.55,1.02,1.17,1.67)
+						local reach=clamp((d.origin.Position-pos).Magnitude/size+1.89,6.11,7.37)
+						local held=front*CF(.09*sin(t*13)*size,(.34+.064*abs(sin(t*11)))*size,-reach*size)*A(-1.51,pi,.12*sin(t*11))
+						local high=front*CF(.11*size,(8.97-2.95*stance)*size,-4.85*size)*A(.79,pi,-.41)
+						local toss=pulse(t,.99,1.22,1.25,1.59)
+						a.grip=d.origin:Lerp(held,ease(t,.54,1.21)):Lerp(high,lift)
+						a.grip=(a.grip+Y*(1.34*size*toss))*A(-toss*1.87,0,toss*.27)
+						if t>=1.64 and not a.slam then
+							a.slam=true impact(true)
+							spray(held.Position,up,.51)
+						end
+						if t>1.88 and t<2.99 and (not a.jerk or t>a.jerk) then
+							a.jerk=t+.395
+							impact(false)
+							sound(swimFX,.14,.69)
+						end
+					else
+						local drift=ease(t,.31,.89)
+						local tgt=front*CF(1.05*size,(6.14-2.6*stance)*size,-4.93*size)*A(-.57*drift,pi,.24*sin(t*9))
+						a.grip=d.origin:Lerp(tgt,drift)
+					end
+					if t>(eat and 3.13 or 1.02) then
+						d.mode=eat and "burst" or "fall" d.since=clock d.origin=d.cf
+						impact(true)
+						spray(d.cf.Position,up,eat and 1.32 or .87)
+						if eat then shake=1.86 end
+					end
+				end
+			end
+			if a.t>=a.durA then act=nil if a.after then press(a.after) end end
+		end
+	end
+	local drive,parts,locks=makeRig(kind,model,workspace,{
+		tree=tree,hug=hug,boil=boil,day=day,map=map,fx=fx,feet=feet,cast=cast,footfall=footfall,effect=effect,stain=stain,rand=rand
+	})
+	local faceTarget=Y*8
+	local function pose(dt)
+		faceTarget=drive({size=size,basis=basis,velocity=velocity,pace=pace,stance=stance,prone=prone,
+			rest=rest,clock=clock,ph=ph,voxEnd=voxEnd,wetEnd=wetEnd,act=act,
+			tvIn=tvIn,crouch=crouch,air=air},dt)
+	end
+	local secondary=bind(ctx,"TapOrDrag","MouseRightButton")
+	local motion=bind(ctx,"Drag","MouseDelta",Enum.InputActionType.Direction2D)
+	local wheel=bind(ctx,"Zoom","MouseWheel",Enum.InputActionType.Direction1D)
+	local pointer=bind(ctx,"Cursor","MousePosition",Enum.InputActionType.ViewportPosition)
+	local tap
+	local pitch=clamp(math.asin(clamp(cam.CFrame.LookVector.Y,-1,1)),-1.3,1.3)
+	local zoomGoal,zoom,clearance=34,34,34
+	local ctr
+	local function startCamera()
+		cam.CameraType=Enum.CameraType.Scriptable
+		zoomGoal=math.clamp(13.6*size,9,52)
+		if (boil or hug or tree) then
+			heading=CFrame.fromAxisAngle(Y,tree and 2.933 or 2.668)*facing
+			pitch=tree and -.032 or -.167 zoomGoal=(tree and 11.46 or 12.911)*size
+		elseif day then
+			heading=CFrame.fromAxisAngle(Y,1.25)*facing
+			pitch=.228 zoomGoal=12.367*size
+		end
+		zoom=zoomGoal clearance=zoom
+		ctr=pos+up*cfg.focus*size+(day and facing*size*2.08 or O)
+		UIS.MouseBehavior=Enum.MouseBehavior.Default
+		UIS.MouseIconEnabled=true
+	end
+	local function pointerUp()
+		UIS.MouseBehavior=Enum.MouseBehavior.Default
+		local item=tap
+		tap=nil
+		if item and not item.block and os.clock()-item.start<.29 and item.travel<5 then
+			if tree then press("Maw") elseif hug then press("Bite") elseif boil then press("Feast") elseif day then press("Harvest") elseif kind==2 or kind==5 then press("Lance") elseif kind==3 then press("Grab") elseif kind==6 then press("Hook") end
+		end
+	end
+	on(secondary.Pressed,function()
+		if usable() then
+			tap={start=os.clock(),travel=0,block=tvIn~=nil,point=pointer:GetState()}
+		end
+	end)
+	on(secondary.Released,pointerUp)
+	on(UIS.WindowFocusReleased,function() tap=nil UIS.MouseBehavior=Enum.MouseBehavior.Default end)
+	local function readView(play)
+		if not play then tap=nil end
+		if tap then
+			local pt=pointer:GetState()
+			local delta=pt-tap.point
+			tap.point=pt
+			if tap.relative then
+				delta=motion:GetState()
+				UIS.MouseBehavior=Enum.MouseBehavior.LockCurrentPosition
+			elseif tap.travel>5 and (pt.X<4 or pt.Y<4 or pt.X>cam.ViewportSize.X-4 or pt.Y>cam.ViewportSize.Y-4) then
+				tap.relative=true
+			end
+			if delta.Magnitude>0 and delta.Magnitude<max(cam.ViewportSize.X*.42,290) then
+				tap.travel+=delta.Magnitude
+				if tap.travel>=5 then
+					heading=tangent(CFrame.fromAxisAngle(Y,-delta.X*.0052)*heading,Y)
+					pitch=clamp(pitch-delta.Y*.0043,-1.39,1.32)
+				end
+			end
+		else
+			UIS.MouseBehavior=Enum.MouseBehavior.Default
+		end
+		UIS.MouseIconEnabled=not tap or tap.travel<5
+		if play then
+			local scroll=wheel:GetState()
+			if scroll~=0 then zoomGoal=clamp(zoomGoal*1.133^(-math.sign(scroll)),day and size*.18 or 2.8,day and size*22 or (boil or hug or tree) and size*22 or 94) end
+		end
+	end
+	local function follow(dt)
+		if boil or hug or tree then
+			local goal=pos+(Y*(4.97-1.771*stance)+facing*(.27+1.441*stance))*size
+			if tree then goal+=Y*tree.height end
+			if hug then goal+=Y*size*(hug.lift or 0)*.55 end
+			local distance,angle=zoomGoal,pitch
+			if tree and act and act.watch and not orbit and not tree.low then distance=max(distance,(goal-act.watch).Magnitude*1.57)*1.01 end
+			local low=(boil or hug or tree).low and not orbit
+			if orbit then
+				goal=basis*(faceTarget*size)
+				distance*=tree and .118 or .217
+			elseif low then
+				goal=pos+(Y*.86+facing*3.47)*size
+				distance*=tree and .514 or .419
+				if act and act.watch then
+					goal=goal:Lerp(act.watch,pulse(act.t,0,.64,act.len-.66,act.len))
+				end
+				angle=clamp(angle,-1.23,tree and .57 or .122)
+			elseif act and act.watch then
+				local strength=tree and (.21+.214*ease(tree.height/size,2.77,10.6)) or act.id=="Knell" and .694 or .268
+				goal=goal:Lerp(act.watch,strength*pulse(act.t,0,.93,act.len-.96,act.len))
+			end
+			ctr=ctr:Lerp(goal,rate(dt,orbit and (tree and 26 or 12) or low and 8 or 5.85))
+			zoom=mix(zoom,distance,rate(dt,5.673))
+			local rot=frame(O,heading,Y)*A(angle,0,0)
+			local offset=-rot.LookVector*zoom
+			local wall=workspace:Spherecast(ctr,.44,offset,rp) or cast(ctr,offset)
+			local want=wall and max(.38,wall.Distance-.13) or zoom
+			clearance=min(want,mix(clearance,want,rate(dt,9)))
+			local kick=cfg.Shake*min(2.35,shake)*min(clearance,10*size)
+			local nudge=V(sin(29*clock)*.0078,sin(clock*24)*.0142,cos(clock*35)*.007)*kick
+			cam.CameraType=Enum.CameraType.Scriptable
+			cam.FieldOfView=57.4
+			cam.CFrame=CF(ctr)*rot*CF(nudge.X,nudge.Y,clearance+nudge.Z)*A(0,0,.0056*shake*cfg.Shake*cos(26*clock))
+			cam.Focus=CF(ctr)
+			return
+		end
+		if day then
+			if day.rescale then
+				zoomGoal=12.367*size zoom=zoomGoal clearance=zoom day.rescale=false
+				ctr=pos+Y*4.86*size+facing*2.08*size
+			end
+			local goal=pos+(Y*(4.86-.92*stance)+facing*2.08)*size
+			local distance=zoomGoal
+			local angle=pitch
+			local low=day.low and not orbit
+			if orbit then
+				goal=day.head or goal distance*=.394
+			elseif low then
+				goal=pos+(Y*.397+facing*1.675)*size
+				local target=act and (act.watch or act.mark)
+				if target then
+					goal=goal:Lerp(target+Y*min(size*.084,4.31),pulse(act.t,0,.92,act.len-.88,act.len))
+				end
+				distance*=.247
+				if target then distance=mix(distance,min(69,distance),pulse(act.t,0,.91,act.len-.88,act.len)) end
+				angle=clamp(angle,-1.13,.061)
+			end
+			ctr=ctr:Lerp(goal,rate(dt,low and 11.795 or 3.437))
+			zoom=mix(zoom,distance,rate(dt,4))
+			local rot=frame(O,heading,Y)*A(clamp(angle,-1.36,.431),0,0)
+			local offset=-rot.LookVector*zoom
+			local wall=cast(ctr,offset)
+			local want=wall and max(1,wall.Distance-.14) or zoom
+			clearance=min(want,mix(clearance,want,rate(dt,7)))
+			local kick=cfg.Shake*min(1.63,shake)*min(clearance,10*size)
+			local nudge=V(sin(29*clock)*.0046,sin(clock*22)*.012,cos(clock*35)*.002)*kick
+			cam.CameraType=Enum.CameraType.Scriptable
+			cam.FieldOfView=57
+			cam.CFrame=CF(ctr)*rot*CF(nudge.X,nudge.Y,clearance+nudge.Z)*A(0,0,.003*shake*cfg.Shake*cos(26*clock))
+			cam.Focus=CF(ctr)
+			return
+		end
+		local height=cfg.focus
+		if kind==1 then height-=1.682*max(rest,stance)
+		elseif kind==5 then height-=1.52*stance+1.79*prone+2.27*rest
+		elseif kind==2 then height-=1.54*stance+1.08*prone+2.27*rest
+		elseif kind==3 then height-=1.13*stance+2.12*prone+2.34*rest
+		elseif kind==6 then height-=1.57*stance+.83*prone
+		else height-=3.06*stance end
+		local goal=pos+up*(height*size)
+		if kind==6 and act and act.contact then
+			local u=pulse(act.t,0,math.min(act.contact*.91,.72),math.max(act.len-.583,.74),act.len)
+			goal+=size*(act.dir*1.152+act.dir:Cross(Y)*2.11-up*(act.id=="Split" and 1.66 or .41))*u
+		elseif kind==5 and act and act.id=="Skewer" then
+			local t=act.t
+			local u=pulse(t,0,.46,act.prey and 2.04 or .49,act.prey and 2.669 or .746)
+			local right=act.dir:Cross(Y)
+			goal+=size*(act.dir*1.41+right*(act.mirror or 1)*1.13-up*.7)*u
+		elseif kind==3 and act and act.id=="Kick" then
+			local u=pulse(act.t,0,act.contact,.12+act.contact,act.durA)
+			goal+=size*(act.dir*1.17-up*.88)*u
+		end
+		if kind==1 and act then
+			local t=act.t
+			local airborne=pulse(t,.024,.268,.368,.774)
+			local lock=pulse(t,.471,.977,act.prey and 3.975 or .886,act.prey and 5.408 or 1.347)
+			goal+=size*(up*(1.576*airborne*act.lift-1.567*lock)+act.dir*(.813*airborne+1.246*lock))
+		end
+		if kind==5 and tvIn then
+			local lift=ease(clock-tvIn.breakAt,3.62,5.51)
+			goal=goal-Y*(size*2.581*(1-lift))
+		end
+		if orbit and not tvIn then goal=basis*(faceTarget*size) end
+		if (goal-ctr).Magnitude>48 then ctr=goal end
+		ctr=ctr:Lerp(goal,rate(dt,orbit and 12 or 21))
+		local rot=frame(O,heading,Y)*A(pitch,0,0)
+		local follow=zoomGoal
+		if kind==5 and tvIn then follow*=mix(.617,1,ease(clock-tvIn.breakAt,3.43,5.421)) end
+		if kind==5 and not tvIn and not orbit then follow*=1-.175*stance+.065*prone end
+		zoom=mix(zoom,follow,rate(dt,kind==5 and 7 or 17))
+		local offset=-rot.LookVector*zoom
+		local wall=workspace:Spherecast(ctr,.49,offset,rp) or cast(ctr,offset)
+		local wanted=wall and max(.39,wall.Distance-.13) or zoom
+		clearance=min(wanted,mix(clearance,wanted,rate(dt,14)))
+		local nudge=V(sin(clock*77),sin(clock*94+.4),0)*min(shake,1.5)*cfg.Shake*.22*min(1,clearance/18)
+		if cam.CameraType~=Enum.CameraType.Scriptable then cam.CameraType=Enum.CameraType.Scriptable end
+		cam.CFrame=CF(ctr)*rot*CF(nudge.X,nudge.Y,clearance)
+		cam.Focus=CF(ctr)
+		local fade=clamp((size*(orbit and .67 or 1.08)-clearance)/max(.4,size*.64),0,.87)
+		if abs(parts[1].LocalTransparencyModifier-fade)>.01 then
+			for _,p in parts do p.LocalTransparencyModifier=fade end
+			local opacity=NumberSequence.new(fade)
+			for _,path in locks do
+				for _,b in path.curves do b.Transparency=opacity end
+			end
+		end
+	end
+	for _,k in ipairs({"W","A","S","D","LeftShift"}) do keys[k]=bind(ctx,k,k) end
+	local controls={Crawl="C",Prone="Z",Jump="Space",Dummy="X",Inspect="V",Help="K",Run="E"}
+	if kind~=4 then controls.Appear="T" controls.Rest="F" end
+	if tree then
+		controls.Thorn="MouseLeftButton" controls.Maw="J" controls.Briar="Q" controls.Rive="R"
+		controls.Nest="G" controls.Dive="Y" controls.Crown="B" controls.Cackle="H" controls.Prone=nil
+	elseif hug then
+		controls.Lash="MouseLeftButton" controls.Bite="J" controls.Pounce="Q" controls.Sunder="R"
+		controls.Clamp="G" controls.Whirl="Y" controls.Cast="B" controls.Chase="L" controls.Ambush="H"
+		controls.Prone=nil
+	elseif boil then
+		controls.Thorn="MouseLeftButton" controls.Feast="J" controls.Pale="Q"
+		controls.Rip="R" controls.Signal="G" controls.Knell="Y"
+		controls.Jump=nil controls.Prone=nil
+	elseif day then
+		controls.Pressure="MouseLeftButton" controls.Harvest="J" controls.Skyfall="Q"
+		controls.Split="R" controls.Scythe="G" controls.Collapse="Y" controls.Scale="B"
+		controls.Jump=nil controls.Prone=nil
+	elseif kind==1 then controls.Pounce="MouseLeftButton"
+	elseif kind==5 then
+		for k,v in pairs({Slash="MouseLeftButton",Lance="J",Skewer="Q",Talk="G",Signal="H"}) do controls[k]=v end
+	elseif kind==2 then
+		for k,v in pairs({Slash="MouseLeftButton",Lance="J",Devour="Q",Dash="L",Hook="R",Rend="B",Stomp="Y",Talk="G",Signal="H"}) do controls[k]=v end
+	elseif kind==3 then controls.Kick="MouseLeftButton" controls.Grab="Q"
+	elseif kind==6 then controls.Pulse="MouseLeftButton" controls.Hook="J" controls.Split="Q" controls.Reel="G"
+	else controls.Grab="MouseLeftButton" end
+	session.enable=function(state) ctx.Enabled=state ui.Visible=state tap=nil UIS.MouseBehavior=Enum.MouseBehavior.Default end
+	for id,key in controls do
+		keys[id]=bind(ctx,id,key)
+		on(keys[id].Pressed,function() if key~="MouseLeftButton" or not buttonUnderMouse() then press(id) end end)
+	end
+	if UIS.TouchEnabled then
+		local lookTouch
+		on(UIS.TouchStarted,function(input,processed)
+			if not processed and usable() and not lookTouch and input.Position.X>cam.ViewportSize.X*.42 then
+				lookTouch=input
+			end
+		end)
+		on(UIS.TouchMoved,function(input)
+			if input~=lookTouch or not usable() then return end
+			heading=tangent(CFrame.fromAxisAngle(Y,-input.Delta.X*.0052)*heading,Y)
+			pitch=clamp(pitch-input.Delta.Y*.0043,-1.39,1.32)
+		end)
+		on(UIS.TouchEnded,function(input)
+			if lookTouch==input then lookTouch=nil end
+		end)
+		on(UIS.WindowFocusReleased,function() lookTouch=nil end)
+		local actions={MouseLeftButton="Атака",J="Умение",Q="Q",E="Бег",C="Ниже",X="Цели",Space="Прыжок"}
+		local order={"MouseLeftButton","J","Q","E","C","X","Space"}
+		local slot=0
+		for _,key in order do
+			for id,binding in controls do
+				if binding~=key then continue end
+				local button=make("TextButton",ui,{
+					Name="Touch"..id,Text=actions[key],Font=Enum.Font.GothamBold,TextSize=13,
+					TextColor3=RGB(250,246,236),BackgroundColor3=RGB(29,29,35),
+					BackgroundTransparency=.16,BorderSizePixel=0,AnchorPoint=Vector2.new(1,1),
+					Position=UDim2.new(1,-20-(slot%3)*70,1,-105-math.floor(slot/3)*44),
+					Size=UDim2.fromOffset(65,39),ZIndex=12,
+				})
+				make("UICorner",button,{CornerRadius=UDim.new(0,8)})
+				make("InputBinding",keys[id],{UIButton=button})
+				slot+=1
+			end
+		end
+	end
+	local function held(k) return keys[k]:GetState() and 1 or 0 end
+	local nextRefresh,nextHud=0,0
+	local function tickFrame(raw)
+		local dt=min(.135,raw)
+		clock+=dt
+		if not root.Parent or not char.Parent or not cam.Parent then stop() return end
+		if clock>=nextRefresh then refresh() nextRefresh=clock+.18 end
+		if menuOpen then
+			clock-=dt
+			hum:Move(O,false) hum.Jump=false
+			UIS.MouseBehavior=Enum.MouseBehavior.Default UIS.MouseIconEnabled=true
+			return
+		end
+		local play=usable()
+		readView(play)
+		local touchMove=UIS.TouchEnabled and hum.MoveDirection or O
+		hum:Move(O,false)
+		hum.Jump=false
+		for p in pairs(muted[char] or {}) do
+			if p.Parent and p.LocalTransparencyModifier<1 then p.LocalTransparencyModifier=1 end
+		end
+		view=heading
+		local wish=play and not tvIn and view*(held("W")-held("S"))+view:Cross(up)*(held("D")-held("A")) or O
+		if play and not tvIn and wish.Magnitude<.01 and touchMove.Magnitude>.01 then
+			wish=plane(touchMove,up)
+		end
+		if wish.Magnitude>1 then wish=wish.Unit end
+		if wish.Magnitude>.01 and orbit then orbit=false end
+		if play and not act and not tvIn and not buttonUnderMouse() then
+			if keys.Lash and keys.Lash:GetState() then press("Lash") end
+			if keys.Thorn and keys.Thorn:GetState() then press("Thorn") end
+			if keys.Pressure and keys.Pressure:GetState() then press("Pressure") end
+			if keys.Slash and keys.Slash:GetState() then press("Slash") end
+			if keys.Kick and keys.Kick:GetState() then press("Kick") end
+			if keys.Pulse and keys.Pulse:GetState() then press("Pulse") end
+		end
+		local frameStart=pos
+		local steps=max(1,math.ceil(dt*(day and 42 or 70)))
+		for _=1,steps do
+			combat(dt/steps)
+			if not tvIn and not (kind==1 and act) then move(dt/steps,wish,running or held("LeftShift")==1) end
+		end
+		local targetDir=act and tangent(act.dir,up) or (wish.Magnitude>.01 and wish or facing)
+		local angle=math.atan2(up:Dot(facing:Cross(targetDir)),facing:Dot(targetDir))
+		facing=tangent(CFrame.fromAxisAngle(up,((boil or tree) and clamp(angle*rate(dt,act and 11 or 6.1),-dt*5.9,dt*5.9) or day and clamp(angle*rate(dt,1.89),-dt*.64,dt*.64) or angle*rate(dt,act and 28 or 14)))*facing,up)
+		if (boil or hug or tree) then stance=mix(stance,crouch and 1 or 0,rate(dt,3.8))
+		elseif day then stance=mix(stance,crouch and 1 or 0,rate(dt,1.63))
+		elseif kind==4 then
+			prone=clamp(prone+(crawl and 1.14 or -1.03)*dt,0,1)
+			stance=smooth(prone)
+		elseif kind==5 then
+			stance=mix(stance,crouch and 1 or 0,rate(dt,crouch and 10.1 or 8.6))
+			prone=mix(prone,crawl and ease(stance,.38,.91) or 0,rate(dt,crawl and 9.7 or 13.2))
+			rest=mix(rest,sit and 1 or 0,rate(dt,6))
+		else
+			stance=mix(stance,crouch and 1 or 0,rate(dt,9))
+			rest=mix(rest,sit and 1 or 0,rate(dt,6))
+			prone=mix(prone,crawl and 1 or 0,rate(dt,9))
+		end
+		local traveled=plane(pos-frameStart,Y).Magnitude
+		pace=mix(pace,(air or (kind==1 and act)) and 0 or clamp(traveled/max(.001,dt*cfg.speed),0,1),rate(dt,12))
+		basis=basis:Lerp(frame(pos,facing,up),rate(dt,22))
+		if not tree and not day and not boil and not hug and not tvIn then
+			local roof=cast(pos+up*.18,up*(10.44*cfg.size))
+			local tall=kind==4 and (10.25-6.5*stance) or kind==5 and (10.38-3.98*stance-3.67*prone) or 10.38
+			local capacity=roof and clamp((roof.Distance-.15)/tall,.48,cfg.size) or cfg.size
+			size=mix(size,capacity,rate(dt,11))
+		end
+		if autoIntro and not air and not act then beginArrival() end
+		if updateArrival then updateArrival() end
+		pose(dt)
+		if tree then tree.after() end
+		if hug then hug.contact() end
+		if boil then boil.draw() end
+		echoes()
+		for i=#fx,1,-1 do
+			local v=fx[i]
+			v.t+=dt
+			if v.t>=v.life then
+				v.p:Destroy()
+				fx[i]=fx[#fx] fx[#fx]=nil
+			else v.run(v.t/v.life,v.t) end
+		end
+		shake*=math.exp(-dt*6.35) noise*=math.exp(-dt*5)
+		follow(dt)
+		overlay.Saturation=-.17
+		overlay.TintColor=RGB(255,250,242)
+		overlay.Contrast=.075+noise*.15
+		if tree then tree.grade(dt) elseif boil then boil.grade(dt) elseif hug then hug.grade(dt) end
+		if day then day.sky(dt) end
+		if clock>=nextHud then dryBlood() hud() nextHud=clock+.04 end
+	end
+	refresh()
+	local roof=cast(pos+up*.18,up*(10.44*cfg.size))
+	if not tree and not day and not boil and not hug and roof then size=clamp((roof.Distance-.15)/10.38,.48,cfg.size) end
+	startCamera()
+	if autoIntro and not air then beginArrival() end
+	if kind==5 and tvIn then ctr-=Y*(size*2.581) zoom=zoomGoal*.617 clearance=zoom end
+	Run:BindToRenderStep(ROOT,Enum.RenderPriority.Camera.Value+10,function(dt)
+		if current~=session then return end
+		local ok,err=xpcall(tickFrame,debug.traceback,dt)
+		if not ok then stop() warn("[Morph GUI] "..tostring(err)) end
+	end)
+end
+local function mountMenu()
+	local Tween=game:GetService("TweenService")
+	local off,scale=UDim2.fromOffset,UDim2.fromScale
+	local v2=Vector2.new
+	local L,R,C=Enum.TextXAlignment.Left,Enum.TextXAlignment.Right,Enum.TextXAlignment.Center
+	local mono,bold,heavy,normal=Enum.Font.Code,Enum.Font.GothamBold,Enum.Font.GothamBlack,Enum.Font.GothamMedium
+	local cloud,gray,dusk,night=RGB(250,246,236),RGB(167,167,174),RGB(32,32,38),RGB(15,15,19)
+	local fire,rose=RGB(223,55,47),RGB(255,97,77)
+	local function animate(item,t,props)
+		local tw=Tween:Create(item,TweenInfo.new(t,Enum.EasingStyle.Quart,Enum.EasingDirection.Out),props)
+		tw:Play()
+		return tw
+	end
+	local function rect(parent,name,x,y,w,h,col,op,z)
+		return make("Frame",parent,{Name=name,Position=off(x,y),Size=off(w,h),BackgroundColor3=col,
+			BorderSizePixel=0,BackgroundTransparency=op or 0,ZIndex=z or 1})
+	end
+	local function outline(item,col,opacity,width)
+		return make("UIStroke",item,{Color=col,Thickness=width or 1,Transparency=opacity or 0,ApplyStrokeMode=Enum.ApplyStrokeMode.Border})
+	end
+	local function rounded(item,r)
+		make("UICorner",item,{CornerRadius=UDim.new(0,r)})
+		return item
+	end
+	local function uiText(parent,str,x,y,w,h,sz,font,color,align,z)
+		return make("TextLabel",parent,{Name="Caption",Position=off(x,y),Size=off(w,h),Text=str,
+			BackgroundTransparency=1,Font=font or normal,TextSize=sz,TextColor3=color or cloud,
+			TextXAlignment=align or L,ZIndex=z or 5})
+	end
+	local function clickArea(parent,name,x,y,w,h,z)
+		return make("TextButton",parent,{Name=name,AutoButtonColor=false,BackgroundTransparency=1,Text="",
+			Position=off(x,y),Size=off(w,h),ZIndex=z or 12})
+	end
+	local function fadeRamp(ob,rotation,a,b,c)
+		return make("UIGradient",ob,{Rotation=rotation,Color=ColorSequence.new({
+			ColorSequenceKeypoint.new(0,a),ColorSequenceKeypoint.new(.5,b),ColorSequenceKeypoint.new(1,c)})})
+	end
+	local function bar(parent,x,y,w,h,color,angle,z,trans)
+		local box=rect(parent,"Line",x,y,w,h,color,trans,z or 6)
+		box.AnchorPoint=v2(.5,.5) box.Rotation=angle
+		return box
+	end
+	local function hover(button,bg,base,over)
+		button.MouseEnter:Connect(function() animate(bg,.16,{BackgroundColor3=over}) end)
+		button.MouseLeave:Connect(function() animate(bg,.21,{BackgroundColor3=base}) end)
+	end
+	local function mark(parent,x,y,s)
+		for i=-1,1 do
+			bar(parent,x+i*9*s,y-i*3*s,5*s,(i==0 and 35 or 27)*s,fire,22,6)
+		end
+	end
+	local veil=rect(hub,"Curtain",0,0,1,1,RGB(3,3,7),.24)
+	veil.Size=scale(1,1)
+	local board=rounded(rect(veil,"Morph GUI",0,0,1040,616,night),14)
+	board.AnchorPoint=v2(.5,.5) board.Position=scale(.5,.5)
+	local scaler=make("UIScale",board,{Scale=.9})
+	outline(board,RGB(90,83,84),.21)
+	local dock=rounded(rect(hub,"OpenMorphs",20,0,124,39,night,.08,4),7)
+	dock.Position=UDim2.new(0,20,1,-61) dock.Visible=false
+	outline(dock,RGB(121,98,97),.17)
+	mark(dock,18,19,.52)
+	uiText(dock,"ОБЛИКИ",37,0,65,39,12,bold)
+	uiText(dock,"N",97,0,18,39,15,mono,rose,C)
+	local dockBtn=clickArea(dock,"Open",0,0,124,39)
+	buttonUnderMouse=function()
+		if not dock.Visible then return false end
+		local p=UIS:GetMouseLocation()-Gui:GetGuiInset()-dock.AbsolutePosition
+		return p.X>=-2 and p.Y>=-2 and p.X<=dock.AbsoluteSize.X+2 and p.Y<=dock.AbsoluteSize.Y+2
+	end
+	mark(board,43,41,1)
+	uiText(board,"MORPH",76,17,138,46,34,heavy)
+	uiText(board,"GUI",202,17,70,46,34,heavy,rose)
+	rect(board,"Rule",25,82,990,1,RGB(63,59,64),.25)
+	local soundBox=rounded(rect(board,"Audio",780,21,169,41,dusk),7)
+	local bars={}
+	for i=1,5 do bars[i]=bar(soundBox,18+4*i,20.5,2,9,rose,0,5) end
+	local soundText=uiText(soundBox,"Звук включён",54,0,112,41,14,bold)
+	local soundButton=clickArea(soundBox,"Sound",0,0,169,41)
+	hover(soundButton,soundBox,dusk,RGB(52,48,53))
+	local cross=rounded(rect(board,"Exit",971,21,43,41,dusk),7)
+	for _,i in ipairs({-1,1}) do bar(cross,21,20,19,2,cloud,i*45) end
+	local exitButton=clickArea(cross,"Close",0,0,43,41)
+	hover(exitButton,cross,dusk,RGB(134,49,46))
+	uiText(board,"ВЫБОР ОБЛИКА",27,92,245,31,15,bold,gray)
+	uiText(board,string.format("%02d",#choices),300,92,35,31,16,mono,gray,R)
+	local tiles={}
+	local function viewport(parent,name,x,y,w,h,z)
+		local vp=make("ViewportFrame",parent,{Name=name,Position=off(x,y),Size=off(w,h),BackgroundTransparency=1,
+			Ambient=RGB(155,146,153),LightColor=RGB(255,227,204),LightDirection=V(-.76,-.81,.65),ZIndex=z})
+		local c=make("Camera",vp,{FieldOfView=31})
+		vp.CurrentCamera=c
+		return vp,c
+	end
+	for slot,i in choices do
+		local data=catalog[i]
+		local y=126+79*(slot-1)
+		local tile=rounded(rect(board,data.id,25,y,312,72,RGB(29,29,35)),8)
+		local rim=outline(tile,RGB(64,62,69),.45)
+		local avatar=rounded(rect(tile,"Portrait",8,12,74,47,RGB(53,50,54)),5)
+		local shades={RGB(162,76,64),RGB(116,83,86),RGB(76,92,109),RGB(80,110,117),RGB(140,90,66),RGB(110,91,55),RGB(112,138,152),RGB(185,65,56),RGB(41,97,181),RGB(140,113,74)}
+		fadeRamp(avatar,51,shades[i],RGB(50,45,51),RGB(22,23,29))
+		local vp,cam=viewport(avatar,"PortraitView",0,0,74,47,3)
+		rounded(vp,5)
+		local title=uiText(tile,data.title,94,10,188,28,19,bold)
+		local tag=uiText(tile,data.tag,94,36,184,22,15,normal,gray)
+		local idx=uiText(tile,string.format("%02d",slot),265,23,30,26,15,mono,gray,R)
+		local key=clickArea(tile,"Select"..i,0,0,312,72)
+		tiles[i]={bg=tile,rim=rim,title=title,tag=tag,num=idx,key=key,cam=cam,vp=vp,y=y}
+		key.MouseEnter:Connect(function()
+			if selected~=i then animate(tile,.2,{BackgroundColor3=RGB(46,45,51),Position=off(29,y)}) end
+		end)
+		key.MouseLeave:Connect(function()
+			if selected~=i then animate(tile,.2,{BackgroundColor3=RGB(29,29,35),Position=off(25,y)}) end
+		end)
+	end
+	local activeBar=rounded(rect(board,"Selection",23,141,4,68,rose,0,8),2)
+	local resetBox=rounded(rect(board,"Reset",25,542,312,50,RGB(28,28,33)),7)
+	outline(resetBox,RGB(68,66,73),.3)
+	local resetButton=clickArea(resetBox,"Avatar",0,0,312,50)
+	uiText(resetBox,"Вернуть аватар",17,0,239,50,16,bold)
+	uiText(resetBox,"M",265,0,30,50,17,mono,gray,C)
+	hover(resetButton,resetBox,RGB(28,28,33),RGB(48,46,52))
+	local stage=rounded(rect(board,"Viewer",360,104,655,404,RGB(22,21,26)),9)
+	stage.ClipsDescendants=true
+	outline(stage,RGB(69,60,66),.16)
+	local horizon=fadeRamp(stage,89,RGB(92,88,103),RGB(234,177,170),RGB(117,89,108))
+	for i=1,26 do
+		local x=i*25
+		rect(stage,"Grid",x,0,1,404,RGB(239,197,174),.97,1)
+	end
+	for i=1,16 do rect(stage,"Grid",0,i*25,655,1,RGB(239,197,174),.97,1) end
+	local redSky=RGB(176,51,41)
+	for i=1,28 do
+		local r=283-i*6
+		local glow=rounded(rect(stage,"Glow",329-r,201-r,2*r,2*r,redSky,.968,2),r)
+		fadeRamp(glow,90,RGB(85,39,48),RGB(255,224,217),RGB(119,103,103))
+	end
+	for _,r in ipairs({164,171}) do
+		local ring=rounded(rect(stage,"Orbit",329-r,200-r,r*2,r*2,cloud,1,3),r)
+		outline(ring,RGB(225,136,112),.724)
+	end
+	for j=0,71 do
+		local a=j*tau/72
+		bar(stage,329+cos(a)*177,200+sin(a)*177,j%6==0 and 11 or 4,1,RGB(244,158,129),j*5,3,j%6==0 and .34 or .64)
+	end
+	for _,s in ipairs({-1,1}) do
+		for _,k in ipairs({-1,1}) do
+			local x,y=327.5+308*s,202+183*k
+			bar(stage,x-7*s,y,15,1,gray,0,6,.24)
+			bar(stage,x,y-7*k,1,15,gray,0,6,.24)
+		end
+	end
+	local dust={}
+	local rng=Random.new(4781)
+	for i=1,36 do
+		local d=i%4==0 and 3 or 2
+		local p=rect(stage,"Mote",0,0,d,d,i%3==0 and rose or RGB(255,199,151),.5,4)
+		dust[i]={p,rng:NextNumber(23,632),rng:NextNumber(0,395),rng:NextNumber(5,21)}
+	end
+	local vp,cam=viewport(stage,"Model",0,0,655,404,5)
+	local viewer=clickArea(stage,"Rotate",0,0,655,404,7)
+	local dot=rounded(rect(stage,"Signal",35,34,7,7,rose,0,8),5)
+	local counter=uiText(stage,"07 / 07",52,23,105,28,15,mono,cloud,L,8)
+	local viewHint=uiText(stage,"Перетащи для поворота",32,353,174,25,14,normal,gray,L,8)
+	local focusBox=rounded(rect(stage,"Magnify",503,337,119,38,RGB(38,36,43),.1,8),6)
+	outline(focusBox,RGB(107,90,91),.52)
+	local focusButton=clickArea(focusBox,"Zoom",0,0,119,38,11)
+	local focusLabel=uiText(focusBox,"Лицо",40,0,69,38,15,bold,cloud,C,9)
+	outline(rounded(rect(focusBox,"Lens",16,10,12,12,cloud,1,9),9),cloud,0,1.7)
+	bar(focusBox,30,24,8,2,cloud,48,9)
+	hover(focusButton,focusBox,RGB(38,36,43),RGB(64,55,62))
+	local name=uiText(board,"Elder Mimic",361,518,383,44,32,heavy)
+	local desc=uiText(board,"",362,563,401,32,15,normal,gray)
+	local primary=rounded(rect(board,"Morph",768,532,247,60,fire),8)
+	local gradient=fadeRamp(primary,17,RGB(251,240,240),RGB(255,255,255),RGB(215,195,191))
+	local mainText=uiText(primary,"Превратиться",17,0,187,59,20,bold,cloud,C)
+	bar(primary,215,30,19,2,cloud,0)
+	bar(primary,221,26,11,2,cloud,45)
+	bar(primary,221,34,11,2,cloud,-45)
+	local apply=clickArea(primary,"Apply",0,0,247,60)
+	hover(apply,primary,fire,RGB(250,76,59))
+	local testPose,lowPose,helping=false,0,false
+	local poseBox=rounded(rect(stage,"Stance",503,289,119,38,RGB(38,36,43),.1,8),6)
+	outline(poseBox,RGB(107,90,91),.52)
+	local poseBtn=clickArea(poseBox,"Pose",0,0,119,38,11)
+	bar(poseBox,24,19,12,12,rose,45,9)
+	bar(poseBox,24,19,8,8,night,45,9)
+	local poseText=uiText(poseBox,"Поза",37,0,74,38,15,bold,cloud,C,9)
+	hover(poseBtn,poseBox,RGB(38,36,43),RGB(64,55,62))
+	local helpBox=rounded(rect(board,"Controls",579,21,188,41,dusk),7)
+	uiText(helpBox,"Управление",13,0,129,41,15,bold,cloud,C)
+	local helpKey=rounded(rect(helpBox,"Key",145,9,25,23,RGB(51,50,59),0,4),4)
+	uiText(helpKey,"K",0,0,25,22,15,mono,cloud,C,5)
+	local helpBtn=clickArea(helpBox,"Keymap",0,0,188,41)
+	hover(helpBtn,helpBox,dusk,RGB(52,48,53))
+	local instructions=rounded(rect(stage,"Keymap",0,0,655,404,RGB(17,16,22),.04,18),9)
+	instructions.Visible=false
+	uiText(instructions,"УПРАВЛЕНИЕ",28,16,300,38,19,heavy,rose,L,19)
+	local activeHelp=uiText(instructions,"",339,17,287,38,17,bold,cloud,R,19)
+	rect(instructions,"Rule",28,64,599,1,RGB(76,71,77),0,19)
+	local common={{"WASD","Движение"},{"Shift / E","Бег"},{"Пробел","Прыжок"},{"ПКМ","Вращать камеру"},{"Колесо","Приблизить"},{"V","Фокус на лице"},{"X","Поставить манекены"},{"N / M","Меню / аватар"}}
+	local commonRows={}
+	local bindings={
+		[1]={{"ЛКМ","Прыжок и удар когтями"},{"F","Поза охотника"},{"C / Z","Красться"},{"T","Появиться заново"}},
+		[2]={{"ЛКМ","Серия ударов"},{"ПКМ / J","Пронзить"},{"Q / Y","Захват / топот"},{"R / B","Подцеп / разрыв"},{"L","Бросок вперёд"},{"G / H","Голос / сигнал"},{"C / Z / F","Ползти / сесть"},{"T","Телевизор"}},
+		[5]={{"Q","Поднять и пронзить"},{"ЛКМ","Захват / выпад"},{"ПКМ / J","Пронзить"},{"C / Z","Низкая стойка / ползти"},{"F","Сесть"},{"G / H","Голос / сигнал"},{"T","Телевизор / выход"},{"T ещё раз","Ускорить помехи"}},
+	}
+	local helpRows={}
+	for col=1,2 do
+		for j=1,8 do
+			local x,y=28+(col-1)*309,79+(j-1)*36
+			local slot=rounded(rect(instructions,"Key",x,y,87,27,RGB(48,44,52),0,19),4)
+			local key=uiText(slot,"",0,0,87,27,14,bold,cloud,C,20)
+			local note=uiText(instructions,"",x+98,y,204,27,15,normal,cloud,L,20)
+			if col==1 then commonRows[j]={key,note} key.Text=common[j][1] note.Text=common[j][2]
+			else helpRows[j]={slot,key,note} end
+		end
+	end
+	local helpDismiss=clickArea(instructions,"Dismiss",0,0,655,404,22)
+	uiText(instructions,"Нажми здесь, чтобы вернуться к модели",27,364,602,28,14,normal,gray,C,21)
+	local function setHelp(state)
+		helping=state instructions.Visible=state
+		if not state then return end
+		for j,pair in commonRows do
+			local label=selected==10 and ({[1]={"WASD","Полёт"},[3]={"Пробел / C","Подъём / спуск"},[6]={"Удерж. ЛКМ","Серия проколов"}})[j] or selected==8 and ({[2]={"Shift / E","Ускорить скольжение"},[3]={"Удерж. ЛКМ","Серия выпадов"}})[j] or selected==7 and ({[2]={"Shift / E","Широкий шаг"},[3]={"B","Сменить масштаб"},[6]={"V","Фокус на голове"}})[j] or common[j]
+			pair[1].Text=label[1] pair[2].Text=label[2]
+		end
+		local keys=bindings[selected]
+		activeHelp.Text=catalog[selected].title
+		for j,r in helpRows do
+			r[1].Visible=keys[j]~=nil
+			r[2].Text=keys[j] and keys[j][1] or ""
+			r[3].Text=keys[j] and keys[j][2] or ""
+		end
+		instructions.Position=off(0,20)
+		animate(instructions,.22,{Position=off(0,0)})
+	end
+	local function poseToggle()
+		testPose=not testPose
+		poseText.Text=testPose and "Стойка" or "Поза"
+		poseText.TextColor3=testPose and rose or cloud
+	end
+	local yaw,zoom,zoomGoal,drag,display=0,0,0,nil,nil
+	local cue=0
+	local viewers={}
+	local function aim(c,at,distance,angle,tilt)
+		local cf=CF(at)*A(0,angle,0)*A(tilt or 0,0,0)*CF(0,0,-distance)
+		c.CFrame=CFrame.lookAt(cf.Position,at)
+	end
+	local pending=uiText(stage,"",36,147,583,56,25,heavy,cloud,C,8)
+	local pendingNote=uiText(stage,"",36,197,583,57,15,normal,gray,C,8)
+	local function maskUi()
+		local failed=display and display.failed
+		local blocked=failed or (selected==1 and not sculptParts) or (selected==8 and not shroudBase) or (selected==9 and not plushReady)
+		pending.Visible=blocked
+		pendingNote.Visible=blocked
+		viewHint.Visible=not blocked
+		poseBox.Visible=not blocked
+		focusButton.Parent.Visible=not blocked
+		if not blocked then return end
+		if failed then
+			pending.Text="Не удалось собрать модель"
+			pendingNote.Text="Выбери другой облик или повтори загрузку. Подробности в Output."
+			mainText.Text="Повторить"
+			return
+		end
+		if selected==9 then
+			pending.Text=plushDone and "Модель недоступна" or "Загрузка Huggy Wuggy"
+			pendingNote.Text=plushDone and "Проверь доступ к сеткам или добавь Huggy Wuggy в Workspace." or "Пока можно выбрать другой облик"
+			mainText.Text=plushDone and "Повторить" or "Загрузка…"
+			return
+		end
+		if selected==8 then
+			pending.Text=shroudDone and "Модель недоступна" or "Загрузка The Boiled One"
+			pendingNote.Text=shroudDone and "Проверь доступ к сеткам или добавь TheBoiledOne в Workspace." or "Пока можно выбрать другой облик"
+			mainText.Text=shroudDone and "Повторить" or "Загрузка…"
+			return
+		end
+		pending.Text=faceStatus
+		pendingNote.Text=fetching and "Пока можно выбрать другой облик" or "Проверь доступ плейса к сеткам и текстуре.\nПодробности загрузки в Output."
+		mainText.Text=fetching and "Загрузка…" or "Повторить"
+	end
+	local function newView(i)
+		local world=make("WorldModel",nil,{Name=catalog[i].id})
+		local body=make("Model",world,{Name="Display"})
+		if (i==1 and not sculptParts) or (i==8 and not shroudBase) or (i==9 and not plushReady) then
+			local still=make("WorldModel",tiles[i].vp,{Name="Loading"})
+			return {world=world,still=still,sculpt=false,drive=function() return V(0,4.51,0) end}
+		end
+		local ok,drive,focus=xpcall(function()
+			local animateRig=makeRig(i,body,world,{})
+			return animateRig,animateRig({clock=1.81},1/60)
+		end,debug.traceback)
+		if not ok then
+			warn("[Morph GUI] "..catalog[i].title.." / "..tostring(drive))
+			world:ClearAllChildren()
+			local still=make("WorldModel",tiles[i].vp,{Name="Unavailable"})
+			return {world=world,still=still,failed=true,drive=function() return Y*4 end}
+		end
+		local tile=tiles[i]
+		local still=world:Clone()
+		still.Parent=tile.vp
+		local lengths={4.95,4.27,3.98,6.96,4.52,6.99,23.1,4.52,5.08,1.9}
+		if i==7 then aim(tile.cam,V(0,5,-2.14),lengths[i],-1.896,.02)
+		else aim(tile.cam,focus+Y*(i==10 and 0 or i==4 and -.446 or -.27),lengths[i],-.23,.036) end
+		return {world=world,drive=drive,focus=focus,still=still,sculpt=sculptParts~=nil,fuzzy=plushReady==true,clad=shroudBase==true,carved=willowArt.ready}
+	end
+	local function choose(i)
+		selected=i
+		lowPose=0 testPose=false poseText.Text="Поза" poseText.TextColor3=cloud setHelp(false)
+		yaw=i==10 and -.233 or i==8 and .056 or i==7 and -1.855 or -.20 zoom=0 zoomGoal=0 drag=nil
+		if display then display.world.Parent=nil end
+		if not viewers[i] then viewers[i]=newView(i) end
+		display=viewers[i] display.world.Parent=vp
+		cue=os.clock()
+		focusLabel.Text=i==7 and "Голова" or "Лицо"
+		local spec=catalog[i]
+		name.Text=spec.title desc.Text=spec.desc
+		counter.Text=string.format("%02d / %02d",table.find(choices,i),#choices)
+		name.Position=off(375,518) name.TextTransparency=.64
+		desc.TextTransparency=1
+		animate(name,.38,{TextTransparency=0,Position=off(361,518)})
+		animate(desc,.42,{TextTransparency=0})
+		mainText.Text=current and current.kind==i and "Продолжить" or "Превратиться"
+		animate(activeBar,.31,{Position=off(23,tiles[i].y+2)})
+		for n,t in tiles do
+			local hot=n==i
+			animate(t.bg,.235,{BackgroundColor3=hot and RGB(57,30,34) or RGB(29,29,35),Position=off(25,t.y)})
+			animate(t.rim,.215,{Color=hot and RGB(222,76,65) or RGB(64,62,69),Transparency=hot and .09 or .45})
+			t.num.TextColor3=hot and rose or gray
+			t.tag.TextColor3=hot and RGB(255,154,133) or gray
+		end
+	end
+	local function switchFocus()
+		zoomGoal=1-zoomGoal yaw=selected==7 and -1.887 or -.12
+		focusLabel.Text=zoomGoal==0 and (selected==7 and "Голова" or "Лицо") or "Целиком"
+	end
+	local function setSound()
+		SETTINGS.Sound=not SETTINGS.Sound
+		soundText.Text=SETTINGS.Sound and "Звук включён" or "Звук выключен"
+		if current then current.audio(SETTINGS.Sound) end
+	end
+	local function renderGui(dt)
+		if not menuOpen or not display then return end
+		local function refreshView(index,ready,flag)
+			local old=viewers[index]
+			if not ready or not old or old.failed or old[flag] then return end
+			local replacement=newView(index)
+			viewers[index]=replacement
+			if display==old then
+				display=replacement
+				display.world.Parent=vp
+			end
+			old.world:Destroy()
+			old.still:Destroy()
+		end
+		refreshView(10,willowArt.ready,"carved")
+		refreshView(9,plushReady,"fuzzy")
+		refreshView(8,shroudBase,"clad")
+		refreshView(1,sculptParts,"sculpt")
+		if pending.Visible and (selected==1 and sculptParts or selected==8 and shroudBase or selected==9 and plushReady) then
+			mainText.Text=current and current.kind==selected and "Продолжить" or "Превратиться"
+		end
+		maskUi()
+		local t=os.clock()
+		local k=t-cue
+		local now=workspace.CurrentCamera
+		if not now then return end
+		local screen=now.ViewportSize
+		local factor=math.min((screen.X-38)/1040,(screen.Y-72)/616,1.31)
+		scaler.Scale=math.max(.15,factor)
+		local pulseK=.5+.5*math.sin(3*t)
+		dot.BackgroundTransparency=.45*pulseK
+		for i,part in bars do
+			part.Size=off(2,SETTINGS.Sound and 6+12*(.5+.5*math.sin(t*5+i*1.77)) or 3)
+		end
+		for i,r in dust do
+			r[1].Position=off(r[2]+8*math.sin(.66*t+i),(r[3]-t*r[4])%408)
+			r[1].BackgroundTransparency=.62+.28*math.sin(t*2.15+i)
+		end
+		zoom=mix(zoom,zoomGoal,rate(dt,11))
+		local i=selected
+		if helping then return end
+		lowPose=mix(lowPose,testPose and 1 or 0,rate(dt,7))
+		local crawl=i==4 and lowPose or 0
+		local ok,subject=pcall(display.drive,{clock=1.64+k,stance=crawl,prone=crawl,rest=i==4 and 0 or lowPose},dt)
+		if not ok then
+			warn("[Morph GUI] "..catalog[i].title.." / "..tostring(subject))
+			display.failed=true
+			display.drive=function() return Y*4 end
+			maskUi()
+			return
+		end
+		local target=i==7 and V(0,5,-2.21) or i==8 and V(-.28,5,0) or V(0,catalog[i].focus, i==1 and -.744 or 0)
+		target=target:Lerp(({V(0,2.88,-1.23),V(0,2.58,-1.11),V(0,2.464,-1.18),V(0,2,-1),V(0,2.7,-1.15),V(0,5.97,-.63),V(0,3.59,-2.24),V(-.32,3.13,-1.92),V(0,4.02,-1.47),V(0,4.92,-.38)})[i],lowPose)
+		local wide=({19.81,21.13,20.86,21.49,21.52,21.8,22.72,21.82,21.7,21.64})[i]-lowPose*({3.31,1.66,1.53,3.98,1.66,4.21,4.27,5.55,3.55,.29})[i]
+		local tight=({5.12,3.81,3.24,6.32,3.73,6.89,10.15,4.58,5.68,2.34})[i]
+		local ctr=target:Lerp(subject+Y*(i==10 and 0 or i==4 and -.226 or -.114),zoom)
+		local distance=mix(wide,tight,zoom)*(1+.082*(1-ease(k,0,.62)))
+		aim(cam,ctr,distance,yaw-.176*lowPose+.115*math.sin(t*.68)-.243*(1-ease(k,0,.58)),.048-.056*zoom+.16*lowPose*(1-zoom))
+	end
+	local menuCount=0
+	showMenu=function()
+		if not alive or changing then return end
+		menuCount+=1 menuOpen=true
+		if current then current.enable(false) end
+		UIS.MouseBehavior=Enum.MouseBehavior.Default UIS.MouseIconEnabled=true
+		dock.Visible=false veil.Visible=true
+		board.Position=scale(.5,.57)
+		veil.BackgroundTransparency=1
+		animate(veil,.26,{BackgroundTransparency=.22})
+		animate(board,.36,{Position=scale(.5,.515)})
+		choose(active or selected)
+		renderGui(0)
+	end
+	closeMenu=function()
+		menuCount+=1
+		local stamp=menuCount
+		drag=nil menuOpen=false changing=true
+		animate(veil,.17,{BackgroundTransparency=1})
+		animate(board,.17,{Position=scale(.5,.54)})
+		task.delay(.174,function()
+			if not alive or menuCount~=stamp then return end
+			veil.Visible=false dock.Visible=true changing=false
+			if current then current.enable(true) end
+		end)
+	end
+	local handlers={}
+	local function connect(signal,fn) handlers[#handlers+1]=signal:Connect(fn) end
+	local function enter(c,index,ticket)
+		if not c or not alive then return end
+		local function recover(reason)
+			if not alive or ticket~=spawnTicket or me.Character~=c then return end
+			stop()
+			active=nil
+			wanted=false
+			warn("[Morph GUI] "..tostring(reason))
+			task.delay(.2,function()
+				if alive and ticket==spawnTicket and not menuOpen and not current then showMenu() end
+			end)
+		end
+		local h=c:WaitForChild("Humanoid",12)
+		local p=c:WaitForChild("HumanoidRootPart",12)
+		if ticket~=spawnTicket or not wanted or not alive or me.Character~=c then return end
+		if not h or not h:IsA("Humanoid") or not p or not p:IsA("BasePart") then
+			recover("Для облика нужны Humanoid и HumanoidRootPart")
+			return
+		end
+		if h.Health<=0 then return end
+		local ok,err=xpcall(start,debug.traceback,c,h,p,index)
+		if not ok then
+			recover(err)
+		elseif current and menuOpen then
+			current.enable(false)
+		end
+	end
+	local function resetAvatar()
+		spawnTicket+=1 active=nil wanted=false retainedPosition=nil
+		stop()
+		if menuOpen then closeMenu() end
+	end
+	chooseMorph=function(index)
+		if changing or not alive then return end
+		local view=viewers[index]
+		if view and view.failed then
+			view.world:Destroy()
+			view.still:Destroy()
+			viewers[index]=nil
+			if display==view then display=nil end
+			choose(index)
+			return
+		end
+		if index==1 and not sculptParts then loadFace() return end
+		if current and current.kind==index then closeMenu() return end
+		if current then retainedPosition=current.where() end
+		stop()
+		active=index selected=index wanted=true spawnTicket+=1
+		closeMenu()
+		enter(me.Character,index,spawnTicket)
+	end
+	local function toggleMenu()
+		if changing or not alive or UIS:GetFocusedTextBox() or Gui.MenuIsOpen then return end
+		if menuOpen then closeMenu() else showMenu() end
+	end
+	connect(me.CharacterAdded,function(c)
+		if wanted and active then task.defer(enter,c,active,spawnTicket) end
+	end)
+	connect(me.CharacterRemoving,function() retainedPosition=nil stop() end)
+	connect(toggle.Pressed,function()
+		if not alive or changing or UIS:GetFocusedTextBox() or Gui.MenuIsOpen then return end
+		if current or menuOpen then resetAvatar() else showMenu() end
+	end)
+	connect(bind(ctrl,"Menu","N").Pressed,toggleMenu)
+	connect(dockBtn.Activated,toggleMenu)
+	connect(exitButton.Activated,toggleMenu)
+	connect(apply.Activated,function() chooseMorph(selected) end)
+	connect(resetButton.Activated,resetAvatar)
+	connect(focusButton.Activated,switchFocus)
+	connect(poseBtn.Activated,poseToggle)
+	connect(helpBtn.Activated,function() setHelp(not helping) end)
+	connect(helpDismiss.Activated,function() setHelp(false) end)
+	connect(soundButton.Activated,setSound)
+	for i,t in tiles do
+		connect(t.key.Activated,function() if menuOpen then choose(i) end end)
+	end
+	connect(viewer.InputBegan,function(input)
+		local k=input.UserInputType
+		if k==Enum.UserInputType.MouseButton1 or k==Enum.UserInputType.Touch then
+			drag={x=input.Position.X,yaw=yaw,touch=k==Enum.UserInputType.Touch and input}
+		end
+	end)
+	connect(UIS.InputChanged,function(input)
+		if menuOpen and drag and (input==drag.touch or input.UserInputType==Enum.UserInputType.MouseMovement) then
+			yaw=drag.yaw+(input.Position.X-drag.x)*.011/math.max(.3,scaler.Scale)
+		end
+	end)
+	connect(UIS.InputEnded,function(input)
+		if drag and (input.UserInputType==Enum.UserInputType.MouseButton1 or input==drag.touch) then drag=nil end
+	end)
+	connect(UIS.WindowFocusReleased,function() drag=nil end)
+	connect(UIS.InputBegan,function(input,eaten)
+		if not menuOpen or changing or UIS:GetFocusedTextBox() or Gui.MenuIsOpen then return end
+		local code=input.KeyCode
+		if code==Enum.KeyCode.K then setHelp(not helping)
+		elseif code==Enum.KeyCode.Left then choose(choices[(table.find(choices,selected)-2)%#choices+1])
+		elseif code==Enum.KeyCode.Right then choose(choices[table.find(choices,selected)%#choices+1])
+		elseif code==Enum.KeyCode.Return then chooseMorph(selected) end
+	end)
+	local function shutdown()
+		if not alive then return end
+		alive=false wanted=false spawnTicket+=1
+		for _,cn in handlers do cn:Disconnect() end
+		stop()
+		for _,v in viewers do
+			v.world:Destroy()
+			v.still:Destroy()
+		end
+		retired=true
+		if sculptParts then for _,p in sculptParts do p:Destroy() end end
+		dummyClosed=true
+		if dummyBase then dummyBase:Destroy() end
+		for _,p in plushParts do p:Destroy() end
+		for _,p in signalParts do p:Destroy() end
+		if prototype then prototype:Destroy() end
+		task.defer(function() if hub.Parent then hub:Destroy() end end)
+	end
+	quit.OnInvoke=shutdown
+	if typeof(script)=="Instance" then connect(script.Destroying,shutdown) end
+	connect(hub.Destroying,shutdown)
+	do
+		changing=true
+		board.Visible=false
+		local splash=rounded(rect(veil,"Loading",0,0,254,64,night,.03),10)
+		splash.AnchorPoint=v2(.5,.5) splash.Position=scale(.5,.5)
+		outline(splash,RGB(90,83,84),.21)
+		mark(splash,29,30,.81)
+		uiText(splash,"MORPH",55,8,90,25,20,heavy)
+		uiText(splash,"GUI",136,8,62,25,20,heavy,rose)
+		uiText(splash,"Загрузка моделей",55,31,158,22,13,normal,gray)
+		local pulse=bar(splash,55,57,38,2,fire,0,7)
+		local begin=os.clock()
+		while alive and not (meshReady and plushDone and shroudDone and sculptDone and springReady and willowArt.done) and os.clock()-begin<2.8 do
+			pulse.Position=off(126-99*cos((os.clock()-begin)*5),58)
+			Run.Heartbeat:Wait()
+		end
+		splash:Destroy()
+		if not alive then return end
+		board.Visible=true
+		changing=false
+	end
+	showMenu()
+	connect(Run.RenderStepped,renderGui)
+	task.spawn(function()
+		for _,i in choices do
+			task.wait(.075)
+			if not alive then return end
+			if not viewers[i] then viewers[i]=newView(i) end
+		end
+	end)
+end
+mountMenu()
