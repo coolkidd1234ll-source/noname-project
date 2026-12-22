@@ -1764,7 +1764,7 @@ local function start(char,hum,root,kind)
 			table.insert(training,m)
 		end
 		if (boil or hug or tree) and #training>0 then return end
-		notify(#training==0 and "Нужно свободное место перед собой" or "Манекены готовы    /    X  поставить заново")
+		notify(#training==0 and "Нужно свободное место перед собой" or "Манекены готовы")
 	end
 	on(Run.PreSimulation,function()
 		if menuOpen then return end
@@ -3210,38 +3210,110 @@ local function start(char,hum,root,kind)
 		end
 	end
 	for _,k in ipairs({"W","A","S","D","LeftShift"}) do keys[k]=bind(ctx,k,k) end
-	local controls={Crawl="C",Prone="Z",Jump="Space",Dummy="X",Inspect="V",Help="K",Run="E"}
-	if kind~=4 then controls.Appear="T" controls.Rest="F" end
-	if tree then
-		controls.Thorn="MouseLeftButton" controls.Maw="J" controls.Briar="Q" controls.Rive="R"
-		controls.Nest="G" controls.Dive="Y" controls.Crown="B" controls.Cackle="H" controls.Prone=nil
-	elseif hug then
-		controls.Lash="MouseLeftButton" controls.Bite="J" controls.Pounce="Q" controls.Sunder="R"
-		controls.Clamp="G" controls.Whirl="Y" controls.Cast="B" controls.Chase="L" controls.Ambush="H"
-		controls.Prone=nil
-	elseif boil then
-		controls.Thorn="MouseLeftButton" controls.Feast="J" controls.Pale="Q"
-		controls.Rip="R" controls.Signal="G" controls.Knell="Y"
-		controls.Jump=nil controls.Prone=nil
-	elseif day then
-		controls.Pressure="MouseLeftButton" controls.Harvest="J" controls.Skyfall="Q"
-		controls.Split="R" controls.Scythe="G" controls.Collapse="Y" controls.Scale="B"
-		controls.Jump=nil controls.Prone=nil
-	elseif kind==1 then controls.Pounce="MouseLeftButton"
-	elseif kind==5 then
-		for k,v in pairs({Slash="MouseLeftButton",Lance="J",Skewer="Q",Talk="G",Signal="H"}) do controls[k]=v end
-	elseif kind==2 then
-		for k,v in pairs({Slash="MouseLeftButton",Lance="J",Devour="Q",Dash="L",Hook="R",Rend="B",Stomp="Y",Talk="G",Signal="H"}) do controls[k]=v end
-	elseif kind==3 then controls.Kick="MouseLeftButton" controls.Grab="Q"
-	elseif kind==6 then controls.Pulse="MouseLeftButton" controls.Hook="J" controls.Split="Q" controls.Reel="G"
-	else controls.Grab="MouseLeftButton" end
-	session.enable=function(state) ctx.Enabled=state ui.Visible=state tap=nil UIS.MouseBehavior=Enum.MouseBehavior.Default end
-	for id,key in controls do
-		keys[id]=bind(ctx,id,key)
-		on(keys[id].Pressed,function() if key~="MouseLeftButton" or not buttonUnderMouse() then press(id) end end)
+	-- The keyboard and the touch panel share the same action IDs.
+	local attacks={
+		[4]={{"Grab","MouseLeftButton","Схватить"}},
+		[7]={{"Pressure","MouseLeftButton","Давить"},{"Harvest","J","Жатва"},{"Skyfall","Q","Падение"},{"Split","R","Разрыв"},{"Scythe","G","Коса"},{"Collapse","Y","Обвал"},{"Scale","B","Размер"}},
+		[10]={{"Thorn","MouseLeftButton","Прокол"},{"Maw","J","К пасти"},{"Briar","Q","Тернии"},{"Rive","R","Отброс"},{"Nest","G","Колыбель"},{"Dive","Y","Пике"},{"Crown","B","Венец"},{"Cackle","H","Смех"}},
+	}
+	local utility={
+		{"Run","E",tree and "Разгон" or "Бег"},
+		{"Crawl","C",tree and "Вниз" or kind==4 and "Лечь" or (day or boil or hug) and "Наклон" or "Красться"},
+		{"Dummy","X","Манекены"},{"Inspect","V",day and "Голова" or "Лицо"},{"Help","K","Подсказка"},
+	}
+	if not (boil or day) then table.insert(utility,3,{"Jump","Space",tree and "Вверх" or "Прыжок"}) end
+	if kind~=4 then
+		local restLabel=kind==1 and "Поза" or kind==6 and "Осмотр" or kind>=7 and "Камера" or "Сесть"
+		table.insert(utility,{"Rest","F",restLabel})
+		table.insert(utility,{"Appear","T",(kind==2 or kind==5) and "ТВ" or "Вход"})
 	end
+	if kind==1 or kind==4 then
+		keys.Prone=bind(ctx,"Prone","Z")
+		on(keys.Prone.Pressed,function() press("Prone") end)
+	elseif kind<=6 then
+		table.insert(utility,{"Prone","Z","Ползти"})
+	end
+	local lookTouch
+	session.enable=function(enabled)
+		ctx.Enabled=enabled
+		ui.Visible=enabled
+		tap=nil
+		lookTouch=nil
+		UIS.MouseBehavior=Enum.MouseBehavior.Default
+	end
+	local function bindPanel(rows,combatSide)
+		for index,row in rows do
+			local id,key=row[1],row[2]
+			local action=bind(ctx,id,key)
+			keys[id]=action
+			on(action.Pressed,function()
+				if key~="MouseLeftButton" or not buttonUnderMouse() then press(id) end
+			end)
+			if not UIS.TouchEnabled then continue end
+			local base=combatSide and (index==1 and RGB(178,45,43) or RGB(66,33,40)) or RGB(28,30,39)
+			local button=make("TextButton",ui,{
+				Name="Touch"..id,Text=row[3],Font=Enum.Font.GothamBold,TextSize=13,
+				TextColor3=RGB(250,246,236),BackgroundColor3=base,AutoButtonColor=false,
+				BackgroundTransparency=.12,BorderSizePixel=0,ZIndex=12,TextWrapped=true,
+			})
+			make("UICorner",button,{CornerRadius=UDim.new(0,9)})
+			make("UIStroke",button,{ApplyStrokeMode=Enum.ApplyStrokeMode.Border,
+				Color=combatSide and RGB(229,115,99) or RGB(157,171,199),Transparency=.55})
+			make("InputBinding",action,{UIButton=button})
+			row.button=button
+			row.base=base
+		end
+	end
+	local skills=attacks[kind]
+	bindPanel(utility,false)
+	bindPanel(skills,true)
 	if UIS.TouchEnabled then
-		local lookTouch
+		local function layout()
+			local screen=ui.AbsoluteSize
+			local cols=screen.X<560 and screen.Y>=440 and 2 or 3
+			local width=math.clamp(math.floor((screen.X*.42-10)/cols)-5,42,88)
+			local height=math.clamp(math.floor((screen.Y-166)/3)-5,32,48)
+			local function placePanel(rows,right)
+				for index,row in rows do
+					local col=(index-1)%cols
+					local line=math.floor((index-1)/cols)
+					local x=10+col*(width+5)
+					local y=64+line*(height+5)
+					if right then
+						x=screen.X-x-width
+						y=screen.Y-math.min(146,screen.Y*.32)-height-line*(height+5)
+					end
+					row.button.Position=UDim2.fromOffset(x,y)
+					row.button.Size=UDim2.fromOffset(width,height)
+					row.button.TextSize=math.clamp(math.floor(width/5.6),10,14)
+				end
+			end
+			placePanel(utility,false)
+			placePanel(skills,true)
+		end
+		on(ui:GetPropertyChangedSignal("AbsoluteSize"),layout)
+		layout()
+		guide.Size=UDim2.new(.9,0,0,48)
+		guide.TextWrapped=true
+		guide.Text=tree and "Удерживай Вверх или Вниз для полёта. Удерживай Прокол для серии." or "Веди пальцем справа, чтобы повернуть камеру. Для тренировки нажми Манекены."
+		place(guide,.5,1,0,-52)
+		local lit=RGB(177,64,48)
+		local panels={utility,skills}
+		session.refreshTouch=function()
+			for _,rows in panels do
+				for _,row in rows do
+					local id=row[1]
+					local selected=keys[id]:GetState() or (act and act.id==id)
+						or (id=="Run" and running) or (id=="Inspect" and orbit)
+						or (id=="Crawl" and crouch and (not crawl or kind==4))
+						or (id=="Prone" and crawl) or (id=="Help" and guide.Visible)
+					row.button.BackgroundColor3=selected and lit or row.base
+					if id=="Appear" and (kind==2 or kind==5) then
+						row.button.Text=tvIn and (tvIn.waiting and "Выйти" or "Ускорить") or "ТВ"
+					end
+				end
+			end
+		end
 		on(UIS.TouchStarted,function(input,processed)
 			if not processed and usable() and not lookTouch and input.Position.X>cam.ViewportSize.X*.42 then
 				lookTouch=input
@@ -3256,24 +3328,6 @@ local function start(char,hum,root,kind)
 			if lookTouch==input then lookTouch=nil end
 		end)
 		on(UIS.WindowFocusReleased,function() lookTouch=nil end)
-		local actions={MouseLeftButton="Атака",J="Умение",Q="Q",E="Бег",C="Ниже",X="Цели",Space="Прыжок"}
-		local order={"MouseLeftButton","J","Q","E","C","X","Space"}
-		local slot=0
-		for _,key in order do
-			for id,binding in controls do
-				if binding~=key then continue end
-				local button=make("TextButton",ui,{
-					Name="Touch"..id,Text=actions[key],Font=Enum.Font.GothamBold,TextSize=13,
-					TextColor3=RGB(250,246,236),BackgroundColor3=RGB(29,29,35),
-					BackgroundTransparency=.16,BorderSizePixel=0,AnchorPoint=Vector2.new(1,1),
-					Position=UDim2.new(1,-20-(slot%3)*70,1,-105-math.floor(slot/3)*44),
-					Size=UDim2.fromOffset(65,39),ZIndex=12,
-				})
-				make("UICorner",button,{CornerRadius=UDim.new(0,8)})
-				make("InputBinding",keys[id],{UIButton=button})
-				slot+=1
-			end
-		end
 	end
 	local function held(k) return keys[k]:GetState() and 1 or 0 end
 	local nextRefresh,nextHud=0,0
@@ -3365,7 +3419,12 @@ local function start(char,hum,root,kind)
 		overlay.Contrast=.075+noise*.15
 		if tree then tree.grade(dt) elseif boil then boil.grade(dt) elseif hug then hug.grade(dt) end
 		if day then day.sky(dt) end
-		if clock>=nextHud then dryBlood() hud() nextHud=clock+.04 end
+		if clock>=nextHud then
+			dryBlood()
+			hud()
+			if session.refreshTouch then session.refreshTouch() end
+			nextHud=clock+.04
+		end
 	end
 	refresh()
 	local roof=cast(pos+up*.18,up*(10.44*cfg.size))
@@ -3437,14 +3496,15 @@ local function mountMenu()
 	local scaler=make("UIScale",board,{Scale=.9})
 	outline(board,RGB(90,83,84),.21)
 	local dock=rounded(rect(hub,"OpenMorphs",20,0,124,39,night,.08,4),7)
-	dock.Position=UDim2.new(0,20,1,-61) dock.Visible=false
+	dock.Position=UIS.TouchEnabled and UDim2.new(.5,-62,1,-48) or UDim2.new(0,20,1,-61)
+	dock.Visible=false
 	outline(dock,RGB(121,98,97),.17)
 	mark(dock,18,19,.52)
 	uiText(dock,"ОБЛИКИ",37,0,65,39,12,bold)
-	uiText(dock,"N",97,0,18,39,15,mono,rose,C)
+	uiText(dock,UIS.TouchEnabled and "" or "N",97,0,18,39,15,mono,rose,C)
 	local dockBtn=clickArea(dock,"Open",0,0,124,39)
 	buttonUnderMouse=function()
-		if not dock.Visible then return false end
+		if not dock.Visible or UIS:GetLastInputType()==Enum.UserInputType.Touch then return false end
 		local p=UIS:GetMouseLocation()-Gui:GetGuiInset()-dock.AbsolutePosition
 		return p.X>=-2 and p.Y>=-2 and p.X<=dock.AbsoluteSize.X+2 and p.Y<=dock.AbsoluteSize.Y+2
 	end
