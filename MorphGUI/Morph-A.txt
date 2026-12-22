@@ -2,7 +2,7 @@
 -- Morph GUI / A / standalone LocalScript
 -- N — выбор облика. M — аватар. K — помощь. X — манекены.
 -- Все модели и визуальные копии целей создаются только на данном клиенте.
-local SETTINGS = { Sound=true, Shake=.45, Intro=true, TVDelay=8.5, LocustDelay=3.45, PracticeCount=3,
+local SETTINGS = { FullFur=false, Sound=true, Shake=.45, Intro=true, TVDelay=8.5, LocustDelay=3.45, PracticeCount=3,
 	WillowHeight=56, HuggyHeight=28, BoiledHeight=50, DayHeight=5357.14, DaySmallHeight=180, DaySmall=false, DayMist=true }
 local catalog={
 	[4]={id="Bon",title="Bon",tag="Аниматроник",size=1,focus=4.99,speed=6.2,
@@ -1021,7 +1021,7 @@ local function makeRig(kind,model,world,env)
 		end
 		tr.Attachment0.Position=X*hand.Size.X*.41
 		tr.Attachment1.Position=-X*hand.Size.X*.49
-		tr.Enabled=active
+		tr.Enabled=active==true
 	end
 	local function plant(i,at,cycle,span,step,dt)
 		local aim=basis*(at*size)
@@ -2082,7 +2082,10 @@ local function start(char,hum,root,kind)
 			elseif not down then pos=nextPoint drop(false)
 			else velocity=O end
 		end
-		if not air and hug then
+		if not air and kind==1 then
+			local stride=mix(6.1,9.25,ease(velocity.Magnitude/size,8,21))
+			ph+=min(plane(pos-prev,Y).Magnitude*tau/(size*stride),dt*15.3)
+		elseif not air and hug then
 			local stride=mix(12.1,19.1,ease(velocity.Magnitude/size,8.5,16.3))
 			ph+=plane(pos-prev,Y).Magnitude*tau/(size*stride)
 		elseif not air and kind==5 then
@@ -3254,9 +3257,9 @@ local function start(char,hum,root,kind)
 			local button=make("TextButton",ui,{
 				Name="Touch"..id,Text=row[3],Font=Enum.Font.GothamBold,TextSize=13,
 				TextColor3=RGB(250,246,236),BackgroundColor3=base,AutoButtonColor=false,
-				BackgroundTransparency=.12,BorderSizePixel=0,ZIndex=12,TextWrapped=true,
+				BackgroundTransparency=.28,BorderSizePixel=0,ZIndex=12,TextWrapped=true,
 			})
-			make("UICorner",button,{CornerRadius=UDim.new(0,9)})
+			make("UICorner",button,{CornerRadius=UDim.new(0,7)})
 			make("UIStroke",button,{ApplyStrokeMode=Enum.ApplyStrokeMode.Border,
 				Color=combatSide and RGB(229,115,99) or RGB(157,171,199),Transparency=.55})
 			make("InputBinding",action,{UIButton=button})
@@ -3268,29 +3271,39 @@ local function start(char,hum,root,kind)
 	bindPanel(utility,false)
 	bindPanel(skills,true)
 	if UIS.TouchEnabled then
+		local shown=true
+		local togglePanel=make("TextButton",ui,{Name="TogglePanel",Text="Скрыть",Font=Enum.Font.GothamBold,
+			TextColor3=paper,TextSize=12,BackgroundColor3=ink,BackgroundTransparency=.21,
+			Position=UDim2.new(.5,24,1,-44),Size=UDim2.fromOffset(68,35),BorderSizePixel=0,ZIndex=12})
+		make("UICorner",togglePanel,{CornerRadius=UDim.new(0,7)})
 		local function layout()
 			local screen=ui.AbsoluteSize
-			local cols=screen.X<560 and screen.Y>=440 and 2 or 3
-			local width=math.clamp(math.floor((screen.X*.42-10)/cols)-5,42,88)
-			local height=math.clamp(math.floor((screen.Y-166)/3)-5,32,48)
+			local narrow=screen.X<560 and screen.Y>=440
+			local cols=narrow and 2 or 3
+			local gap=3
+			local width=clamp(math.floor((screen.X*(narrow and .39 or .31)-6)/cols)-gap,42,71)
+			local height=clamp(math.floor((screen.Y*.445-58)/3)-gap,26,38)
 			local function placePanel(rows,right)
 				for index,row in rows do
 					local col=(index-1)%cols
 					local line=math.floor((index-1)/cols)
-					local x=10+col*(width+5)
-					local y=64+line*(height+5)
-					if right then
-						x=screen.X-x-width
-						y=screen.Y-math.min(146,screen.Y*.32)-height-line*(height+5)
-					end
-					row.button.Position=UDim2.fromOffset(x,y)
-					row.button.Size=UDim2.fromOffset(width,height)
-					row.button.TextSize=math.clamp(math.floor(width/5.6),10,14)
+					local x=7+col*(width+gap)
+					if right then x=screen.X-x-width end
+					local button=row.button
+					button.Visible=shown
+					button.Position=UDim2.fromOffset(x,58+line*(height+gap))
+					button.Size=UDim2.fromOffset(width,height)
+					button.TextSize=clamp(math.floor(width/(#row[3]>14 and 6.2 or 5.2)),8,12)
 				end
 			end
 			placePanel(utility,false)
 			placePanel(skills,true)
 		end
+		on(togglePanel.Activated,function()
+			shown=not shown
+			togglePanel.Text=shown and "Скрыть" or "Кнопки"
+			layout()
+		end)
 		on(ui:GetPropertyChangedSignal("AbsoluteSize"),layout)
 		layout()
 		guide.Size=UDim2.new(.9,0,0,48)
@@ -3496,8 +3509,9 @@ local function mountMenu()
 	local scaler=make("UIScale",board,{Scale=.9})
 	outline(board,RGB(90,83,84),.21)
 	local dock=rounded(rect(hub,"OpenMorphs",20,0,124,39,night,.08,4),7)
-	dock.Position=UIS.TouchEnabled and UDim2.new(.5,-62,1,-48) or UDim2.new(0,20,1,-61)
+	dock.Position=UIS.TouchEnabled and UDim2.new(.5,-92,1,-44) or UDim2.new(0,20,1,-61)
 	dock.Visible=false
+	if UIS.TouchEnabled then make("UIScale",dock,{Scale=.9}) end
 	outline(dock,RGB(121,98,97),.17)
 	mark(dock,18,19,.52)
 	uiText(dock,"ОБЛИКИ",37,0,65,39,12,bold)

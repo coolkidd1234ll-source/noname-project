@@ -6,7 +6,7 @@
       <string name="Source"><![CDATA[-- MORPH GUI V11 / portable client / StarterPlayer > StarterPlayerScripts
 -- N — выбор облика. M — аватар. K — помощь. X — манекены.
 -- Все модели и визуальные копии целей создаются только на данном клиенте.
-local SETTINGS = { Sound=true, Shake=.45, Intro=true, TVDelay=8.5, LocustDelay=3.45, PracticeCount=3,
+local SETTINGS = { FullFur=false, Sound=true, Shake=.45, Intro=true, TVDelay=8.5, LocustDelay=3.45, PracticeCount=3,
 	WillowHeight=56, HuggyHeight=28, BoiledHeight=50, DayHeight=5357.14, DaySmallHeight=180, DaySmall=false, DayMist=true }
 local catalog={
 	{id="ElderMimic",title="Elder Mimic",tag="Засада",size=1.54,focus=4.51,speed=14,
@@ -1017,7 +1017,7 @@ local function fetchPlush()
 				end
 			end
 			if part and not retired then
-				if part.TextureID=="" and not part:FindFirstChildOfClass("SurfaceAppearance") then
+				if not part:FindFirstChildOfClass("SurfaceAppearance") then
 					local appearance=typeof(script)=="Instance" and script:FindFirstChild("PlushMap"..(i<=4 and i or 2))
 					if appearance and appearance:IsA("SurfaceAppearance") then
 						part.Color=Color3.fromHex(row[6])
@@ -1054,6 +1054,11 @@ local function hugRig(model,world,env)
 		for i,r in plushSkins do
 			local p=plushParts[i]:Clone()
 			p.Name=r[1] p.Size=r[5]*k p.Transparency=r[7]
+			p.LocalTransparencyModifier=0
+			-- The blue base mesh already covers both arms and the chest.
+			if not SETTINGS.FullFur and (i==6 or i==7 or i==8 or i==11) and not p:FindFirstChildOfClass("SurfaceAppearance") then
+				p.Transparency=1
+			end
 			p.CanCollide=false p.CanTouch=false p.CanQuery=false
 			p.CastShadow=i==3 or i==4 p.Massless=true p.Anchored=false
 			local offset=CF(r[4]*k)
@@ -1876,8 +1881,9 @@ local function mountMenu()
 	local scaler=make("UIScale",board,{Scale=.9})
 	outline(board,RGB(90,83,84),.21)
 	local dock=rounded(rect(hub,"OpenMorphs",20,0,124,39,night,.08,4),7)
-	dock.Position=UIS.TouchEnabled and UDim2.new(.5,-62,1,-48) or UDim2.new(0,20,1,-61)
+	dock.Position=UIS.TouchEnabled and UDim2.new(.5,-92,1,-44) or UDim2.new(0,20,1,-61)
 	dock.Visible=false
+	if UIS.TouchEnabled then make("UIScale",dock,{Scale=.9}) end
 	outline(dock,RGB(121,98,97),.17)
 	mark(dock,18,19,.52)
 	uiText(dock,"ОБЛИКИ",37,0,65,39,12,bold)
@@ -2920,7 +2926,7 @@ return {springJoints,springMeshes,springTracks}
 			end
 			tr.Attachment0.Position=X*hand.Size.X*.41
 			tr.Attachment1.Position=-X*hand.Size.X*.49
-			tr.Enabled=active
+			tr.Enabled=active==true
 		end
 		local function plant(i,at,cycle,span,step,dt)
 			local aim=basis*(at*size)
@@ -2977,6 +2983,29 @@ return {springJoints,springMeshes,springTracks}
 				return flesh(axis,V(d,d*.9,l*1.1),col)
 			end
 			local sculpt=state.sculptParts
+			-- Pair a smooth swing with a constant-speed stance. Preserve the contact
+			-- position on sloping floors without snapping back to the hip on turns.
+			local function stepPoint(i,cycle,x,z,lift,dt)
+				local f=cycle/tau%1
+				local st=feet[i] or {y=0}
+				feet[i]=st
+				local speed=velocity.Magnitude/size
+				local stride=mix(6.1,9.25,ease(speed,8,21))
+				st.weight=mix(st.weight or 0,min(1,speed/6)*pace,rate(dt,18))
+				local weight=st.weight
+				local swing=f<.5
+				local offset=(f+.25-ease(f,0,.5))*stride*weight
+				local point=V(x,0,z+offset)
+				local floor=cast(basis*(point*size)+Y*(size*1.35),-Y*(size*2.9))
+				local ground=floor and (floor.Position.Y-pos.Y+.045)/size or 0
+				st.y=mix(st.y,air and .63 or ground,rate(dt,24))
+				if st.swing and not swing and not air and not act and pace>.4 and i<=2 then
+					footfall(i)
+					if floor and clock<wetEnd then stain(floor,rand(.27,.58),clock) end
+				end
+				st.swing=swing
+				return point+Y*(st.y+(swing and lift*weight*sin(f*tau)^2 or 0))
+			end
 			local function placeShell(index,c,sz)
 				count+=1
 				local cf=rigCF*(c.Rotation+c.Position*rigSize)
@@ -3042,17 +3071,17 @@ return {springJoints,springMeshes,springTracks}
 				count=0 rigSize=size rigCF=basis
 				local t=act and act.t or -1
 				local missed=act and not act.prey and t>=.16
-				local wind=pulse(t,0,.042,.049,.137)
+				local wind=pulse(t,0,.075,.08,.19)
 				local flight=pulse(t,.036,.227,.403,.795)
 				local pin=pulse(t,.444,.826,missed and .924 or 3.973,missed and 1.376 or 5.51)
 				local hold=act and act.prey and pulse(t,.105,.171,4.034,4.388) or 0
-				local cock=pulse(t,1.303,1.941,2.38,2.745)
+				local cock=missed and 0 or pulse(t,1.303,1.941,2.38,2.745)
 				local armUp=pulse(t,2.251,2.642,2.698,2.974)
 				local slam=pulse(t,2.694,2.968,3.027,3.266)
 				local rip=pulse(t,3.006,3.324,3.825,4.424)
 				local intro=tvIn and (1-ease(clock-tvIn.start,.344,1.55)) or 0
 				local crouched=math.max(stance,rest,intro)*(1-flight)
-				local low=math.max(crouched,pin,wind*.379)
+				local low=math.max(crouched,pin,wind*.21)
 				local step=sin(ph)*pace
 				local breath=sin(clock*1.954)
 				local recover=pulse(t,3.804,4.405,4.617,5.483)
@@ -3077,9 +3106,8 @@ return {springJoints,springMeshes,springTracks}
 				local mark=act and basis:PointToObjectSpace(act.grip.Position)/size or O
 				for i,s in ipairs({1,-1}) do
 					local cycle=ph+(i==2 and pi or 0)
-					local stride=sin(cycle)*pace
 					local root=hip+V(.465*s,.066,.123*step*s)
-					local foot=plant(i,V(s*(1.34-.747*pace),0,.41*s),cycle,1.42,.728,dt)+Y*.28
+					local foot=stepPoint(i,cycle,s*(1.34-.747*pace+.38*low*pace),.41*s*(1-pace)+.22*low,1.04,dt)+Y*.28
 					local front=V(1.69,.303,-1.773)
 					local back=V(-1.51,.307,3.416)
 					local reach=s==1 and front or back
@@ -3087,8 +3115,8 @@ return {springJoints,springMeshes,springTracks}
 						local hitGround=cast(basis*(reach*size)+Y*1.63*size,-Y*3.2*size)
 						if hitGround then reach+=Y*((hitGround.Position.Y-pos.Y)/size) end
 					end
-					foot=foot:Lerp(reach,low*(1-.977*pace))
-					foot=foot:Lerp(V(s*1.093,.372+max(0,stride)*1.562,stride*2.821+.25),low*pace)
+					foot=foot:Lerp(reach,low*(1-pace))
+				
 					foot=foot:Lerp(V(s*1.053,3.276+arc*.79-1.837*ease(t,.338,.691),s==1 and 3.904 or .73-1.54*ease(t,.353,.651)),flight)
 					if s==1 then foot=foot:Lerp(V(1.472,.275,3.228),recover) end
 					local knee=segment(root,foot,V(.455*s,0,-1),2.938,2.765)
@@ -3109,7 +3137,7 @@ return {springJoints,springMeshes,springTracks}
 						wire(tip,tip-f.ZVector*.124-Y*.046,.048,RGB(82,71,75))
 					end
 					local shldr=trunk*V(1.132*s,2.592,.048)
-					local wrist=shldr+V(s*(1.09+.13*breath),-4.361+.611*pace,-.742-stride*2.218)
+					local wrist=shldr+V(s*(1.09+.13*breath),-4.361+.611*pace,-.742-1.89*pace*cos(cycle))
 					local elbow=segment(shldr,wrist,V(s*.882,.162,1),2.192,2.617)
 					local fwd=V(-s*.073,-1,-.078)
 					local normal=unit(X*s+Z*.82,X*s)
@@ -3121,7 +3149,7 @@ return {springJoints,springMeshes,springTracks}
 						local hitGround=cast(basis*(supported*size)+Y*2.15*size,-Y*4.2*size)
 						if hitGround then supported+=Y*((hitGround.Position.Y-pos.Y)/size) end
 					end
-					local crawlHand=V(2.567*s,.21+1.822*max(0,-stride),-2.44-2.694*stride)
+					local crawlHand=low>.001 and stepPoint(i+2,cycle+pi,2.38*s,-2.36,1.32,dt)+Y*.21 or supported
 					wrist=wrist:Lerp(supported:Lerp(crawlHand,pace),low)
 					elbow=elbow:Lerp(side and V(2.941,5.336,-.382) or V(-2.297,2.174,-1.215),low)
 					elbow=elbow:Lerp(segment(shldr,wrist,V(s,.521,.836),2.264,2.645),low*pace)
@@ -3134,7 +3162,7 @@ return {springJoints,springMeshes,springTracks}
 					fwd=fwd:Lerp(V(.293*s,-.284,-1),flight)
 					if act then
 						if not side then
-							local lead=pulse(t,.019,.115,.132,.308)
+							local lead=act.chosen and pulse(t,.012,.191,.2,.33) or 0
 							local pull=mark+V(-.067,.452+.167*pin,.372)
 							local delta=pull-shldr
 							if delta.Magnitude>5.066 then pull=shldr+delta.Unit*5.066 end
@@ -3149,7 +3177,7 @@ return {springJoints,springMeshes,springTracks}
 							local at=mark+V(.195,.625,.405)
 							local raised=V(2.46,7.32,1.58)
 							local clench=pulse(t,1.98,2.269,2.43,2.676)
-							local loadBack=pulse(t,.494,.806,1.48,1.953)
+							local loadBack=pulse(t,.494,.806,missed and .924 or 1.48,missed and 1.376 or 1.953)
 							local restHand=V(2.536,1.362,-.56)
 							local pullBack=V(2.724,2.51,1.92):Lerp(V(2.28,3.465,.513),clench)
 							wrist=wrist:Lerp(restHand,loadBack):Lerp(pullBack,cock)
@@ -6124,7 +6152,10 @@ end
 				elseif not down then pos=nextPoint drop(false)
 				else velocity=O end
 			end
-			if not air and hug then
+			if not air and kind==1 then
+				local stride=mix(6.1,9.25,ease(velocity.Magnitude/size,8,21))
+				ph+=min(plane(pos-prev,Y).Magnitude*tau/(size*stride),dt*15.3)
+			elseif not air and hug then
 				local stride=mix(12.1,19.1,ease(velocity.Magnitude/size,8.5,16.3))
 				ph+=plane(pos-prev,Y).Magnitude*tau/(size*stride)
 			elseif not air and kind==5 then
@@ -7978,7 +8009,7 @@ end
 					at+=a.dir*(.43*size*swing)
 					local bounce=pulse(t,.806,.862,.877,.996)*.172
 					a.grip=CF(at+Y*bounce)*a.startGrip.Rotation:Lerp(a.ground.Rotation,ease(t,.108,.445))*A(.25*swing,0,-.116*swing)
-				else a.grip=a.ground end
+				elseif not a.chosen then a.grip=a.ground end
 				if t>=.806 and not a.landed then
 					a.landed=true impact(false) shake=.85
 					footfall(2)
@@ -8394,7 +8425,7 @@ end
 					if kind==5 and not enemy then enemy=nearby(reach,.48,facing,false) end
 					if not enemy and (key=="Devour" or key=="Skewer") then notify("Подойди ближе и повернись к цели") return end
 				end
-				local primary=kind==5 and key=="Slash"
+				local primary=kind==5 and key=="Slash" and UIS:GetLastInputType()~=Enum.UserInputType.Touch
 				if primary and enemy then key="Skewer" end
 				local dir=enemy and unit(plane(enemy.part.Position-pos,up),view) or view
 				local a={id=key,t=0,durA=lengths[key],dir=dir,chosen=enemy}
@@ -8460,7 +8491,7 @@ end
 							or cast(eye,d.part.Position-eye) then
 							if not slash then a.durA=skewer and .75 or .693 end
 						elseif slash then
-							-- A free jab started without a target. Never catch a passer-by.
+							hit(d,120,"burst",a.dir)
 							a.chosen=nil
 						else
 							a.prey=d
@@ -9429,9 +9460,9 @@ end
 				local button=make("TextButton",ui,{
 					Name="Touch"..id,Text=row[3],Font=Enum.Font.GothamBold,TextSize=13,
 					TextColor3=RGB(250,246,236),BackgroundColor3=base,AutoButtonColor=false,
-					BackgroundTransparency=.12,BorderSizePixel=0,ZIndex=12,TextWrapped=true,
+					BackgroundTransparency=.28,BorderSizePixel=0,ZIndex=12,TextWrapped=true,
 				})
-				make("UICorner",button,{CornerRadius=UDim.new(0,9)})
+				make("UICorner",button,{CornerRadius=UDim.new(0,7)})
 				make("UIStroke",button,{ApplyStrokeMode=Enum.ApplyStrokeMode.Border,
 					Color=combatSide and RGB(229,115,99) or RGB(157,171,199),Transparency=.55})
 				make("InputBinding",action,{UIButton=button})
@@ -9443,29 +9474,39 @@ end
 		bindPanel(utility,false)
 		bindPanel(skills,true)
 		if UIS.TouchEnabled then
+			local shown=true
+			local togglePanel=make("TextButton",ui,{Name="TogglePanel",Text="Скрыть",Font=Enum.Font.GothamBold,
+				TextColor3=paper,TextSize=12,BackgroundColor3=ink,BackgroundTransparency=.21,
+				Position=UDim2.new(.5,24,1,-44),Size=UDim2.fromOffset(68,35),BorderSizePixel=0,ZIndex=12})
+			make("UICorner",togglePanel,{CornerRadius=UDim.new(0,7)})
 			local function layout()
 				local screen=ui.AbsoluteSize
-				local cols=screen.X<560 and screen.Y>=440 and 2 or 3
-				local width=math.clamp(math.floor((screen.X*.42-10)/cols)-5,42,88)
-				local height=math.clamp(math.floor((screen.Y-166)/3)-5,32,48)
+				local narrow=screen.X<560 and screen.Y>=440
+				local cols=narrow and 2 or 3
+				local gap=3
+				local width=clamp(math.floor((screen.X*(narrow and .39 or .31)-6)/cols)-gap,42,71)
+				local height=clamp(math.floor((screen.Y*.445-58)/3)-gap,26,38)
 				local function placePanel(rows,right)
 					for index,row in rows do
 						local col=(index-1)%cols
 						local line=math.floor((index-1)/cols)
-						local x=10+col*(width+5)
-						local y=64+line*(height+5)
-						if right then
-							x=screen.X-x-width
-							y=screen.Y-math.min(146,screen.Y*.32)-height-line*(height+5)
-						end
-						row.button.Position=UDim2.fromOffset(x,y)
-						row.button.Size=UDim2.fromOffset(width,height)
-						row.button.TextSize=math.clamp(math.floor(width/5.6),10,14)
+						local x=7+col*(width+gap)
+						if right then x=screen.X-x-width end
+						local button=row.button
+						button.Visible=shown
+						button.Position=UDim2.fromOffset(x,58+line*(height+gap))
+						button.Size=UDim2.fromOffset(width,height)
+						button.TextSize=clamp(math.floor(width/(#row[3]>14 and 6.2 or 5.2)),8,12)
 					end
 				end
 				placePanel(utility,false)
 				placePanel(skills,true)
 			end
+			on(togglePanel.Activated,function()
+				shown=not shown
+				togglePanel.Text=shown and "Скрыть" or "Кнопки"
+				layout()
+			end)
 			on(ui:GetPropertyChangedSignal("AbsoluteSize"),layout)
 			layout()
 			guide.Size=UDim2.new(.9,0,0,48)
